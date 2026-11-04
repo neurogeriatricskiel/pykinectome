@@ -2,35 +2,31 @@
 bids_data_loader.py — BIDS-structured OMC data loader.
 =======================================================
 
-Concrete implementation of :class:`DataLoader` for the Keep Control dataset
-(BIDS-formatted optical motion capture data).
+Default implementation of :class:`DataLoader` for BIDS-formatted optical
+motion capture data. It navigates ``rawdata/sub-<id>/motion/`` and loads
+the motion TSV file matching the subject ID, task name, tracking system and
+run condition.
 
-This is the default loader used when ``DATA_LOADER_CLASS`` is not set in
-``config.py``.  It navigates the BIDS folder structure
-``rawdata/sub-<id>/motion/`` and loads the appropriate motion TSV file based
-on subject ID, task name, tracking system, and run condition.
-
-For a different data structure, subclass :class:`DataLoader` from
-``data_loader_interface.py`` and implement :meth:`load_raw_data`.
+For a different data structure, see ``data_loader_interface.py``.
 """
 
-from pathlib import Path
 import pandas as pd
+
 from src.data_utils.data_loader_interface import DataLoader
 
 
 class BIDSDataLoader(DataLoader):
     """Load motion capture data from a BIDS-formatted directory tree.
 
-    Expects the following folder structure::
+    Expected folder structure::
 
         raw_data_path/
         └── sub-<sub_id>/
             └── motion/
                 └── sub-<sub_id>_task-<task>_[run-<run>_]tracksys-<sys>_motion.tsv
 
-    The ``run-<on|off>`` token is present only for PD participants.
-    Controls have no run token in their filenames.
+    The ``run-<on|off>`` token is present only for participants with a
+    medication condition; controls have no run token in their file names.
 
     Parameters
     ----------
@@ -45,10 +41,9 @@ class BIDSDataLoader(DataLoader):
         """Load the motion TSV for one subject/task/tracksys/run.
 
         Searches ``raw_data_path/sub-<sub_id>/motion/`` for a file whose name
-        contains all of ``sub_id``, ``task_name``, ``tracksys``, and
-        ``'motion'``.  Among matching files, prefers the one with
-        ``run-<run>`` in the name; falls back to files without any run token
-        (for controls).
+        contains ``sub_id``, ``task_name``, ``tracksys`` and ``'motion'``, and
+        either ``run-<run>`` or no run token at all (controls). The first
+        matching file is returned.
 
         Parameters
         ----------

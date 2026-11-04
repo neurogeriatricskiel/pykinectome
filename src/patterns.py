@@ -1,75 +1,63 @@
 """
-patterns.py — Dominant inter-segmental coordination pattern analysis.
-======================================================================
+patterns.py — Coordination patterns in kinectome graphs.
+========================================================
 
-This module identifies the strongest coordination patterns in kinectome
-graphs and compares their strength between two groups.
+Pipeline Step 3. Each participant's average (or std) kinectome is represented
+as a complete weighted graph: body segments are nodes, their correlations are
+edge weights. For every pattern length and start node:
 
-Pipeline
---------
-1. Load kinectomes for all subjects (once, before any looping).
-2. For each (pattern_length, start_node) combination:
-   a. Extract the strongest path subgraph per subject.
-   b. Find the most common (modal) path in the reference group.
-   c. Evaluate that pattern's strength on every subject in both groups.
-3. Run statistical comparison between groups.
-4. Save all results to a pickle file.
+1. **Participant patterns.** A path of ``length`` body segments is built from
+   the start node, choosing at each step the unvisited neighbour ranked by
+   ``PATTERN_TYPE`` (strongest, 2nd or 3rd strongest, or weakest link).
+   ``PATTERN_TYPE`` can be a list; the analysis then runs once per type, with
+   separate output files.
+2. **Reference pattern.** The pattern shared by most participants of
+   ``PATTERN_REFERENCE_GROUP`` (the modal pattern). Directional kinectomes
+   get a separate reference pattern for each direction (AP, ML, V).
+3. **Group comparison.** The reference pattern is scored on every
+   participant (``Path_Sum`` = sum of its edge weights in the participant's
+   graph, edge weight = r + ``GRAPH_WEIGHT_OFFSET``) and compared between
+   groups (t-test or Mann-Whitney U; outliers removed within each group,
+   ``REMOVE_OUTLIERS``), corrected
+   for multiple comparisons across start nodes with each method in
+   ``PATTERN_CORRECTION_METHODS``.
+4. **Pattern-length agreement.** For each length, the share of the reference
+   group whose own pattern equals the reference pattern. The suggested
+   ``PATTERN_MAX_LENGTH`` is the longest length, counting up from the
+   shortest, whose mean agreement stays >= ``PATTERN_AGREEMENT_THRESHOLD``.
 
-On subsequent runs, if the pickle file already exists it is loaded directly
-and the computation is skipped. The summary CSV is always regenerated from
-the pickle so you can adjust thresholds without recomputing.
+``compare_patterns_between_tasks`` compares the same reference patterns
+between two tasks within subjects (paired).
 
-Pickle filename convention
---------------------------
-``patterns_<type>_<ref_group>_<task>_<direction>_<correlation>.pkl``
+Outputs (``RESULT_BASE_PATH/patterns/``)
+----------------------------------------
+- ``patterns_<type>_<matrix>_<ref group>_<task>_<full|directional>_<corr>.pkl``:
+  saved results, reused on the next run and recomputed automatically when
+  the analysis settings change.
+- ``summary_<...>.csv``: one row per (length, start node, direction), with
+  corrected p-values and significance for every correction method.
+- ``correction_comparison_<...>.csv``: number of significant patterns per
+  correction method, per direction and length.
+- ``patternlength_<...>.csv`` / ``.png``: agreement per pattern length.
 
-e.g. ``patterns_max_weight_Control_walkStroop_AP_pears.pkl``
-
-This encodes the pattern type, reference group, task, direction, and
-correlation method. Different combinations each get their own file.
-
-Configuration (set in config.py)
----------------------------------
-PATTERN_TYPE : str
-    How the path is selected at each greedy traversal step (by absolute
-    edge weight). Supported values:
-      ``"max_weight"``  → strongest: pick the highest-|weight| neighbour
-                          (1st ranked). This is the original behaviour.
-      ``"max_weight_2nd"`` → pick the 2nd highest-|weight| neighbour.
-      ``"max_weight_3rd"`` → pick the 3rd highest-|weight| neighbour.
-      ``"min_weight"``  → weakest: pick the lowest-|weight| neighbour.
-    All types use an identical modal-pattern selection, per-subject scoring,
-    and statistical comparison — only the traversal rule differs. Each type
-    writes to its own pickle/CSV (the type is in the filename), so results
-    for min / 2nd / 3rd / max are kept clearly separate.
-PATTERN_REFERENCE_GROUP : str
-    Which group's modal pattern is used as the template.
-    ``"Control"`` → use control group patterns to compare both groups.
-    ``"Parkinson"`` → use clinical group patterns.
-PATTERN_TASK : str
-    Task to use for pattern analysis (must be in TASK_NAMES).
-PATTERN_DIRECTION : str
-    Movement direction for statistical comparison: ``"AP"``, ``"ML"``, ``"V"``.
-    Patterns are always extracted for all three directions; this controls
-    which direction is compared statistically.
-PATTERN_MIN_LENGTH : int
-    Minimum path length to search (default 2).
-PATTERN_MAX_LENGTH : int
-    Maximum path length to search (default 20).
+Settings (``config.py``): ``PATTERN_TYPE``, ``PATTERN_REFERENCE_GROUP``,
+``PATTERN_TASK``, ``PATTERN_MIN_LENGTH``, ``PATTERN_MAX_LENGTH``,
+``PATTERN_MATRIX_TYPE``, ``PATTERN_CORRECTION_METHODS``,
+``PATTERN_AGREEMENT_THRESHOLD``.
 """
 
-from src.data_utils.data_loader import load_kinectomes
-from src.data_utils import groups
-from src.graph_utils import kinectome2pattern
+import pickle
+from collections import defaultdict
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from scipy import stats
+from statsmodels.stats.multitest import multipletests
+
+from src.data_utils.statistics import iqr_keep_mask
 from src.graph_utils.graphs import build_graph
 from src.kinectome_characteristics import calc_std_avg_matrices
-import numpy as np
-from collections import defaultdict, Counter
-import networkx as nx
-import pandas as pd
-from pathlib import Path
-import pickle
-from scipy import stats
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -102,21 +90,22 @@ def jaccard_similarity(edges1, edges2):
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Pattern-type traversal dispatch
+# Pattern extraction
 # ──────────────────────────────────────────────────────────────────────────────
 
 def ranked_pattern_subgraph(G, length, start_node, rank, largest=True):
     """Greedy path walk selecting the ``rank``-th neighbour by |weight|.
 
-    Generalises ``strongest_pattern_subgraph`` (rank=0, largest=True) and
-    ``min_pattern_subgraph`` (rank=0, largest=False). At each step the
-    unvisited neighbours are ordered by absolute edge weight and the
-    neighbour at position ``rank`` is chosen:
+    At each step the unvisited neighbours are ordered by absolute edge weight
+    and the neighbour at position ``rank`` is chosen:
 
     * ``largest=True``  → neighbours sorted high→low |weight|; rank 0 = the
       strongest link, rank 1 = 2nd strongest, rank 2 = 3rd strongest.
     * ``largest=False`` → neighbours sorted low→high |weight|; rank 0 = the
       weakest link.
+
+    ``rank=0, largest=True`` gives exactly the same path as
+    ``kinectome2pattern.strongest_pattern_subgraph`` (Saegner et al. 2025).
 
     If fewer than ``rank + 1`` neighbours are available at a step, the walk
     falls back to the last available (closest-ranked) neighbour so the path
@@ -127,7 +116,7 @@ def ranked_pattern_subgraph(G, length, start_node, rank, largest=True):
     G : nx.Graph
         The input graph.
     length : int
-        Number of nodes to include in the path (edges = length - 1).
+        Number of nodes (body segments) in the path (edges = length - 1).
     start_node : node
         Node to start the path from.
     rank : int
@@ -181,25 +170,41 @@ def ranked_pattern_subgraph(G, length, start_node, rank, largest=True):
 
 # PATTERN_TYPE → (rank, largest) for the greedy neighbour choice at each step.
 _PATTERN_TYPE_SPEC = {
-    'max_weight':     (0, True),   # strongest link  (original behaviour)
+    'max_weight':     (0, True),   # strongest link
     'max_weight_2nd': (1, True),   # 2nd strongest link
     'max_weight_3rd': (2, True),   # 3rd strongest link
     'min_weight':     (0, False),  # weakest link
 }
 
+_PATTERN_TYPE_LABEL = {
+    'max_weight':     'highest (1st) weighted link',
+    'max_weight_2nd': '2nd highest weighted link',
+    'max_weight_3rd': '3rd highest weighted link',
+    'min_weight':     'lowest (weakest) weighted link',
+}
+
+
+def _pattern_types(setting):
+    """``PATTERN_TYPE`` from config as a list of types (accepts a string or a list)."""
+    types = [setting] if isinstance(setting, str) else list(setting)
+    unknown = [t for t in types if t not in _PATTERN_TYPE_SPEC]
+    if not types or unknown:
+        raise ValueError(
+            f"config.PATTERN_TYPE = {setting!r} is not supported. "
+            f"Choose one or more of: {sorted(_PATTERN_TYPE_SPEC)}."
+        )
+    return list(dict.fromkeys(types))  # drop duplicates, keep order
+
 
 def extract_pattern(G, pattern_length, start_node, pattern_type):
     """Extract one path subgraph according to ``pattern_type``.
-
-    Dispatches to :func:`ranked_pattern_subgraph`. ``max_weight`` reproduces
-    the original ``strongest_pattern_subgraph`` result exactly.
 
     Parameters
     ----------
     G : nx.Graph
         Subject graph.
     pattern_length : int
-        Number of nodes in the path.
+        Number of nodes (body segments) in the path.
     start_node : node
         Starting marker.
     pattern_type : str
@@ -227,35 +232,35 @@ def extract_pattern(G, pattern_length, start_node, pattern_type):
 # ──────────────────────────────────────────────────────────────────────────────
 
 def get_pattern_for_subject(all_kinectomes, marker_list, full,
-                             pattern_length, start_node, pattern_type='max_weight',
-                             matrix_type='avg'):
-    """Extract the coordination pattern per subject for ``pattern_type``.
+                            pattern_length, start_node, pattern_type='max_weight',
+                            matrix_type='avg'):
+    """Extract every participant's pattern, separately for each direction.
 
-    For each subject, builds a weighted graph from their average kinectome
-    and extracts a path of ``pattern_length`` nodes starting from
-    ``start_node`` using a greedy traversal. The neighbour chosen at each
-    step depends on ``pattern_type`` (strongest / 2nd / 3rd strongest /
-    weakest link by absolute weight); see :func:`extract_pattern`.
+    For each participant, a weighted graph is built from their kinectome
+    (``matrix_type``) and a path of ``pattern_length`` nodes is extracted from
+    ``start_node`` (see :func:`extract_pattern`).
 
     Parameters
     ----------
     all_kinectomes : dict
-        ``{group: {sub_id: {task: {kinematic: {direction: {'avg': matrix}}}}}}``.
+        ``{group: {sub_id: {task: {kinematic: {direction: {'avg': matrix, 'std': matrix}}}}}}``.
     marker_list : list[str]
         Ordered marker names (after exclusion).
     full : bool
         Whether kinectomes are full combined-direction matrices.
     pattern_length : int
-        Number of edges in the path.
+        Number of nodes (body segments) in the path.
     start_node : str
-        Starting marker node for the path search.
+        Starting node of the path.
     pattern_type : str, optional
         Traversal rule (default ``"max_weight"``).
+    matrix_type : str, optional
+        ``'avg'`` or ``'std'`` kinectome (default ``'avg'``).
 
     Returns
     -------
     dict
-        ``{group: {key: [{'edges': ..., 'nodes': ..., 'graph': ...}]}}``
+        ``{group: {key: [{'edges', 'nodes', 'graph', 'sub_id', 'direction'}]}}``
         where ``key`` = ``sub_id_task_kinematic_direction``.
     """
     subject_patterns = defaultdict(lambda: defaultdict(list))
@@ -294,6 +299,8 @@ def get_pattern_for_subject(all_kinectomes, marker_list, full,
                                 'edges': list(pattern_graph.edges(data=True)),
                                 'nodes': list(pattern_graph.nodes()),
                                 'graph': pattern_graph,
+                                'sub_id': sub_id,
+                                'direction': direction,
                             })
                         except Exception:
                             continue
@@ -301,29 +308,25 @@ def get_pattern_for_subject(all_kinectomes, marker_list, full,
     return subject_patterns
 
 
-def get_avg_group_patterns(subject_patterns, pattern_length, start_node):
-    """Find the most common (modal) pattern across subjects in each group.
+def get_avg_group_patterns(subject_patterns):
+    """Find each group's reference (modal) pattern, separately per direction.
 
-    Every subject always has a strongest path of any length because the greedy
-    traversal always finds the next highest-weight edge. This function counts
-    how many subjects share each unique path (by edge set) and returns the
-    most frequently occurring one as the group's representative pattern.
+    Counts how many participants share each unique path (by edge set) and
+    takes the most frequent one as the group's pattern. Each direction (AP,
+    ML, V, or 'full') gets its own reference pattern.
 
     Parameters
     ----------
     subject_patterns : dict
         Output of :func:`get_pattern_for_subject`.
-    pattern_length : int
-        Number of edges in the path.
-    start_node : str
-        Starting marker node.
 
     Returns
     -------
     dict
-        ``{group: {'edges': ..., 'nodes': ..., 'graph': ...,
-        'n_subjects': int, 'frequency': int}}``.
-        ``frequency`` = how many subjects had this exact path.
+        ``{group: {direction: {'edges', 'nodes', 'graph', 'n_subjects',
+        'frequency'}}}``. ``frequency`` = number of participants with exactly
+        this path; ``n_subjects`` = participants with a pattern in this
+        direction.
     """
     group_patterns = {}
 
@@ -331,85 +334,69 @@ def get_avg_group_patterns(subject_patterns, pattern_length, start_node):
         if not subjects:
             continue
 
-        # Count occurrences per unique subject (key = sub_id_task_kin_direction,
-        # so same subject appears 3× for AP/ML/V — count sub_id only once per path)
-        path_subjects = {}   # canonical -> set of sub_ids
-        path_store    = {}   # canonical -> one example pattern
+        path_subjects = {}      # direction -> canonical path -> set of sub_ids
+        path_store = {}         # direction -> canonical path -> one example pattern
+        subjects_per_dir = {}   # direction -> set of sub_ids with a pattern
 
         for key, pattern_list in subjects.items():
-            sub_id = key.split('_')[0]
             for pattern in pattern_list:
+                direction = pattern['direction']
+                sub_id = pattern['sub_id']
                 canonical = frozenset(
                     (min(u, v), max(u, v))
                     for u, v, _ in pattern['edges']
                 )
-                if canonical not in path_subjects:
-                    path_subjects[canonical] = set()
-                path_subjects[canonical].add(sub_id)
-                path_store[canonical] = pattern
+                path_subjects.setdefault(direction, {}).setdefault(canonical, set()).add(sub_id)
+                path_store.setdefault(direction, {})[canonical] = pattern
+                subjects_per_dir.setdefault(direction, set()).add(sub_id)
 
-        if not path_subjects:
-            continue
+        for direction, paths in path_subjects.items():
+            # Most common path = shared by most participants
+            most_common_key = max(paths, key=lambda k: len(paths[k]))
+            best_pattern = path_store[direction][most_common_key]
 
-        # Most common path = shared by most unique subjects
-        most_common_key = max(path_subjects, key=lambda k: len(path_subjects[k]))
-        frequency  = len(path_subjects[most_common_key])
-        n_subjects = len({key.split('_')[0] for key in subjects.keys()})
-        best_pattern = path_store[most_common_key]
-
-        group_patterns[group] = {
-            'edges':      best_pattern['edges'],
-            'nodes':      best_pattern['nodes'],
-            'graph':      best_pattern['graph'],
-            'n_subjects': n_subjects,
-            'frequency':  frequency,
-        }
+            group_patterns.setdefault(group, {})[direction] = {
+                'edges':      best_pattern['edges'],
+                'nodes':      best_pattern['nodes'],
+                'graph':      best_pattern['graph'],
+                'n_subjects': len(subjects_per_dir[direction]),
+                'frequency':  len(paths[most_common_key]),
+            }
 
     return group_patterns
 
 
 def get_pattern_values_for_subjects(all_kinectomes, group_patterns, full,
-                                     marker_list, result_base_path,
-                                     pattern_length, start_node, save_csv=False,
-                                     matrix_type='avg'):
-    """Evaluate the group pattern strength on every subject.
+                                    marker_list, matrix_type='avg'):
+    """Score the reference patterns on every participant.
 
-    For each group-level reference pattern, builds each subject's kinectome
-    graph and sums the weights of the edges that form the reference pattern
-    path.  This gives one ``Path_Sum`` value per subject per direction,
-    which is then compared statistically between groups.
+    For each reference pattern, the participant's graph is built and the
+    weights of the pattern's edges are summed (``Path_Sum``). Each direction
+    is scored with its own reference pattern.
 
     Parameters
     ----------
     all_kinectomes : dict
-        Nested kinectome dict.
+        Nested kinectome dict (see :func:`get_pattern_for_subject`).
     group_patterns : dict
         Output of :func:`get_avg_group_patterns`.
     full : bool
         Whether kinectomes are full matrices.
     marker_list : list[str]
         Ordered marker names.
-    result_base_path : str or Path
-        Root results directory.
-    pattern_length : int
-        Number of edges in the path.
-    start_node : str
-        Starting marker node.
-    save_csv : bool, optional
-        Save per-combination CSV (default False).
+    matrix_type : str, optional
+        ``'avg'`` or ``'std'`` kinectome (default ``'avg'``).
 
     Returns
     -------
     pd.DataFrame
         Columns: ``Pattern_Group``, ``Subject_Group``, ``Subject``, ``Task``,
         ``Kinematics``, ``Direction``, ``Pattern``, ``Path_Sum``,
-        ``Weakest_Link``.
+        ``Weakest_Link``, ``Drop_Reason``.
     """
     pattern_values_data = []
 
-    for pattern_group, group_pattern in group_patterns.items():
-        group_pattern_edges = [(u, v) for u, v, _ in group_pattern['edges']]
-        pattern_name = ' → '.join(group_pattern['nodes'])
+    for pattern_group, direction_patterns in group_patterns.items():
 
         for subject_group in all_kinectomes:
             for sub_id in all_kinectomes[subject_group]:
@@ -423,6 +410,12 @@ def get_pattern_values_for_subjects(all_kinectomes, group_patterns, full,
                         )
 
                         for direction in direction_list:
+                            group_pattern = direction_patterns.get(direction)
+                            if group_pattern is None:
+                                continue
+                            group_pattern_edges = [(u, v) for u, v, _ in group_pattern['edges']]
+                            pattern_name = ' → '.join(group_pattern['nodes'])
+
                             matrix = dirs[direction][matrix_type] if dirs[direction] else None
                             if matrix is None:
                                 continue
@@ -462,9 +455,8 @@ def get_pattern_values_for_subjects(all_kinectomes, group_patterns, full,
                             else:
                                 path_sum = np.nan
                                 weakest_link = None
-                                # Why did this subject fail to score? Record the
-                                # missing edge(s) so a sub-18 comparison can be
-                                # traced to an exact edge rather than guessed at.
+                                # Record the missing edge(s), so a dropped
+                                # participant can be traced to an exact edge.
                                 if missing_edges:
                                     drop_reason = (
                                         'missing_edge:' +
@@ -486,28 +478,19 @@ def get_pattern_values_for_subjects(all_kinectomes, group_patterns, full,
                                 'Drop_Reason':    drop_reason,
                             })
 
-    df = pd.DataFrame(pattern_values_data)
-
-    if save_csv and not df.empty:
-        save_path = Path(result_base_path) / 'patterns'
-        save_path.mkdir(parents=True, exist_ok=True)
-        df.to_csv(
-            save_path / f"path_values_length_{pattern_length}_start_{start_node}.csv",
-            index=False
-        )
-
-    return df
+    return pd.DataFrame(pattern_values_data)
 
 
 def compare_groups_statistical(pattern_values_df, pattern_group,
-                                subject_group1, subject_group2,
-                                kinematics=None, direction=None, task=None):
+                               subject_group1, subject_group2,
+                               kinematics=None, direction=None, task=None):
     """Compare pattern strength between two groups statistically.
 
     Automatically selects t-test (normal data) or Mann-Whitney U (otherwise),
     checked per group with Shapiro-Wilk.  Effect size: Cohen's d (t-test) or
-    rank-biserial correlation (Mann-Whitney U), interpreted as small/medium/
-    large following Cohen (1988): 0.2 / 0.5 / 0.8.
+    rank-biserial correlation (Mann-Whitney U); positive = ``subject_group1``
+    larger. |effect| is labelled small/medium/large following Cohen (1988):
+    0.2 / 0.5 / 0.8.
 
     Parameters
     ----------
@@ -525,11 +508,18 @@ def compare_groups_statistical(pattern_values_df, pattern_group,
     Returns
     -------
     dict or None
-        Statistical results, or None if fewer than 3 subjects in either group.
+        Statistical results (``p_value`` unrounded), or None if fewer than 3
+        participants in either group.
+
+    Outliers are removed within each group before the test when
+    ``REMOVE_OUTLIERS`` is set (``OUTLIER_IQR_K``).
     """
-    def _filter(df, group):
-        mask = ((df['Pattern_Group'] == pattern_group) &
-                (df['Subject_Group'] == group))
+    from config import OUTLIER_IQR_K, REMOVE_OUTLIERS
+
+    def _filter(df, group=None):
+        mask = df['Pattern_Group'] == pattern_group
+        if group is not None:
+            mask &= df['Subject_Group'] == group
         if kinematics:
             mask &= df['Kinematics'] == kinematics
         if direction:
@@ -538,11 +528,10 @@ def compare_groups_statistical(pattern_values_df, pattern_group,
             mask &= df['Task'] == task
         return df[mask]
 
-    # ── Diagnostics: how many subjects actually enter this comparison? ────────
-    # A fully-connected graph with bound_value=None means EVERY subject should
-    # score EVERY predefined group path. If the retained n is ever below the
-    # number of rows the filter returned, subjects are being dropped (NaN
-    # Path_Sum) and the reason is printed so it can be traced to an exact edge.
+    # ── How many participants actually enter this comparison? ────────────────
+    # With a fully connected graph every participant should score every
+    # reference pattern. If fewer are retained (NaN Path_Sum), the reason is
+    # printed so it can be traced to an exact edge.
     rows1 = _filter(pattern_values_df, subject_group1)
     rows2 = _filter(pattern_values_df, subject_group2)
 
@@ -578,26 +567,28 @@ def compare_groups_statistical(pattern_values_df, pattern_group,
         if rep2:
             print(f"      {rep2}")
 
+    # Outliers within each group
+    n1_out = n2_out = 0
+    if REMOVE_OUTLIERS:
+        keep1 = iqr_keep_mask(data1.values, OUTLIER_IQR_K)
+        keep2 = iqr_keep_mask(data2.values, OUTLIER_IQR_K)
+        n1_out, n2_out = int((~keep1).sum()), int((~keep2).sum())
+        data1, data2 = data1[keep1], data2[keep2]
+
     if len(data1) < 3 or len(data2) < 3:
         print(f"  ✗ SKIPPED (n<3) in {task} {direction} {kinematics}: "
               f"{subject_group1} n={len(data1)}, {subject_group2} n={len(data2)}")
         return None
 
-    raw1 = pattern_values_df[
-        (pattern_values_df['Pattern_Group'] == pattern_group) &
-        (pattern_values_df['Subject_Group'] == subject_group1)
-    ]['Weakest_Link'].value_counts()
-    raw2 = pattern_values_df[
-        (pattern_values_df['Pattern_Group'] == pattern_group) &
-        (pattern_values_df['Subject_Group'] == subject_group2)
-    ]['Weakest_Link'].value_counts()
+    # Most common weakest link per group, within this comparison
+    raw1 = rows1['Weakest_Link'].value_counts()
+    raw2 = rows2['Weakest_Link'].value_counts()
 
     weakest1 = raw1.index[0] if not raw1.empty else 'N/A'
     weakest2 = raw2.index[0] if not raw2.empty else 'N/A'
 
-    pattern_name = (pattern_values_df[
-        pattern_values_df['Pattern_Group'] == pattern_group
-    ]['Pattern'].iloc[0] if not pattern_values_df.empty else 'N/A')
+    pattern_rows = _filter(pattern_values_df)
+    pattern_name = pattern_rows['Pattern'].iloc[0] if not pattern_rows.empty else 'N/A'
 
     _, p_norm1 = stats.shapiro(data1)
     _, p_norm2 = stats.shapiro(data2)
@@ -612,11 +603,12 @@ def compare_groups_statistical(pattern_values_df, pattern_group,
              (len(data2) - 1) * data2.std(ddof=1) ** 2) /
             (len(data1) + len(data2) - 2)
         )
-        effect = abs(data1.mean() - data2.mean()) / pooled_std if pooled_std > 0 else np.nan
+        effect = (data1.mean() - data2.mean()) / pooled_std if pooled_std > 0 else np.nan
     else:
         stat, p = stats.mannwhitneyu(data1, data2, alternative='two-sided')
         test_type = "Mann-Whitney U"
-        effect = 1 - (2 * stat) / (len(data1) * len(data2))
+        # scipy's U is the U of data1, so r = 2U/(n1*n2) - 1 (positive = group1 larger)
+        effect = (2 * stat) / (len(data1) * len(data2)) - 1
 
     sig = ('p<0.001' if p < 0.001 else 'p<0.01' if p < 0.01
            else 'p<0.05' if p < 0.05 else 'n.s.')
@@ -636,42 +628,265 @@ def compare_groups_statistical(pattern_values_df, pattern_group,
         'weakest_link_g2': weakest2,
         'test_type':       test_type,
         'statistic':       stat,
-        'p_value':         round(p, 4),
+        'p_value':         p,
         'normal':          normal,
         'g1_mean':         round(data1.mean(), 3),
         'g1_std':          round(data1.std(ddof=1), 3),
         'g1_n':            len(data1),
         'g1_n_total':      n1_total,
         'g1_n_dropped':    n1_total - n1_kept,
+        'g1_n_outliers':   n1_out,
         'g2_mean':         round(data2.mean(), 3),
         'g2_std':          round(data2.std(ddof=1), 3),
         'g2_n':            len(data2),
         'g2_n_total':      n2_total,
         'g2_n_dropped':    n2_total - n2_kept,
+        'g2_n_outliers':   n2_out,
         'effect_size':     round(effect, 3),
     }
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Multiple-comparison correction
+# ──────────────────────────────────────────────────────────────────────────────
+
+# Methods of statsmodels.stats.multitest.multipletests
+_CORRECTION_METHODS = (
+    'bonferroni', 'sidak', 'holm-sidak', 'holm', 'simes-hochberg', 'hommel',
+    'fdr_bh', 'fdr_by', 'fdr_tsbh', 'fdr_tsbky',
+)
+
+
+def _p_level(p):
+    """Significance label of a p-value."""
+    if not np.isfinite(p):
+        return ''
+    return ('p<0.001' if p < 0.001
+            else 'p<0.01'  if p < 0.01
+            else 'p<0.05'  if p < 0.05
+            else 'n.s.')
+
+
+def correct_within_families(summary_df, methods, family_size, alpha=0.05):
+    """Correct the pattern p-values for multiple comparisons.
+
+    A family is all start nodes of one pattern length and direction
+    (``family_size`` = number of start nodes). Start nodes without a test
+    (e.g. fewer than 3 participants) count as p = 1, so every family has the
+    same size. With ``'bonferroni'`` this gives ``min(p * family_size, 1)``.
+
+    Adds three columns per method: ``p_value_<method>`` (adjusted p-value),
+    ``significant_<method>`` (the method's decision at ``alpha``) and
+    ``p_level_<method>``.
+
+    Parameters
+    ----------
+    summary_df : pd.DataFrame
+        Summary table with columns ``pattern_length``, ``direction`` and
+        ``p_value_raw``.
+    methods : list[str]
+        Correction methods (see ``_CORRECTION_METHODS``).
+    family_size : int
+        Number of start nodes per pattern length and direction.
+    alpha : float, optional
+        Family-wise error rate / false discovery rate (default 0.05).
+
+    Returns
+    -------
+    pd.DataFrame
+        ``summary_df`` with the added columns.
+    """
+    for method in methods:
+        summary_df[f'p_value_{method}'] = np.nan
+        summary_df[f'significant_{method}'] = False
+        summary_df[f'p_level_{method}'] = ''
+
+    for _, grp_idx in summary_df.groupby(['pattern_length', 'direction']).groups.items():
+        p_raw = summary_df.loc[grp_idx, 'p_value_raw'].astype(float).to_numpy()
+        finite = np.isfinite(p_raw)
+        n_pad = max(family_size - int(finite.sum()), 0)
+        p_family = np.concatenate([p_raw[finite], np.ones(n_pad)])
+
+        for method in methods:
+            reject, p_adj, _, _ = multipletests(p_family, alpha=alpha, method=method)
+            adj = np.full(len(p_raw), np.nan)
+            sig = np.zeros(len(p_raw), dtype=bool)
+            adj[finite] = p_adj[:finite.sum()]
+            sig[finite] = reject[:finite.sum()]
+            summary_df.loc[grp_idx, f'p_value_{method}'] = adj
+            summary_df.loc[grp_idx, f'significant_{method}'] = sig
+            summary_df.loc[grp_idx, f'p_level_{method}'] = [_p_level(p) for p in adj]
+
+    return summary_df
+
+
+def correction_comparison_table(summary_df, methods):
+    """Number of significant patterns per correction method.
+
+    Parameters
+    ----------
+    summary_df : pd.DataFrame
+        Summary table after :func:`correct_within_families`.
+    methods : list[str]
+        Correction methods.
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per direction and pattern length (plus one ``all`` row per
+        direction): number of tests, significant uncorrected, and
+        significant per method.
+    """
+    cols = ['significant_raw'] + [f'significant_{m}' for m in methods]
+    names = {'significant_raw': 'uncorrected', **{f'significant_{m}': m for m in methods}}
+    rows = []
+    for direction, ddf in summary_df.groupby('direction', sort=False):
+        per_length = ddf.groupby('pattern_length')
+        tab = per_length[cols].sum().astype(int)
+        tab.insert(0, 'n_tests', per_length.size())
+        tab = tab.reset_index()
+        tab['pattern_length'] = tab['pattern_length'].astype(str)
+        total = {'pattern_length': 'all', 'n_tests': len(ddf),
+                 **{c: int(ddf[c].sum()) for c in cols}}
+        tab = pd.concat([tab, pd.DataFrame([total])], ignore_index=True)
+        tab.insert(0, 'direction', direction)
+        rows.append(tab)
+    return pd.concat(rows, ignore_index=True).rename(columns=names)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Pattern-length agreement
+# ──────────────────────────────────────────────────────────────────────────────
+
+def pattern_length_agreement(summary_df, save_dir, file_stem, threshold):
+    """Agreement on the reference pattern for each pattern length.
+
+    Agreement of one reference pattern = share of the reference group whose
+    own pattern equals it (``pattern_frequency / pattern_n_subjects``).
+    Agreement is high for short patterns and decays as paths lengthen into
+    weaker, noisier edges. For each direction, the suggested maximum pattern
+    length is the longest length, counting up from the shortest, whose mean
+    agreement stays >= ``threshold``.
+
+    Parameters
+    ----------
+    summary_df : pd.DataFrame
+        Summary table of :func:`patterns_main` (columns ``direction``,
+        ``pattern_length``, ``pattern_frequency``, ``pattern_n_subjects``).
+    save_dir : Path
+        Output folder.
+    file_stem : str
+        Stem of the summary CSV; outputs are named
+        ``patternlength_<...>.csv`` / ``.png``.
+    threshold : float
+        Agreement threshold (``PATTERN_AGREEMENT_THRESHOLD``).
+
+    Returns
+    -------
+    table : pd.DataFrame
+        Per direction and length: number of patterns, mean and median
+        agreement, and share of patterns with agreement >= threshold.
+    suggested_max : dict[str, int or None]
+        Suggested maximum pattern length per direction.
+    """
+    import matplotlib.pyplot as plt
+
+    df = summary_df.copy()
+    df['pattern_frequency'] = pd.to_numeric(df['pattern_frequency'], errors='coerce')
+    df['pattern_n_subjects'] = pd.to_numeric(df['pattern_n_subjects'], errors='coerce')
+    df = df[df['pattern_n_subjects'] > 0].copy()
+    if df.empty:
+        print("  Pattern-length agreement: no patterns to evaluate.")
+        return pd.DataFrame(), {}
+    df['agreement'] = df['pattern_frequency'] / df['pattern_n_subjects']
+
+    tables, suggested_max = [], {}
+    for direction, ddf in df.groupby('direction', sort=False):
+        g = ddf.groupby('pattern_length')
+        tab = pd.DataFrame({
+            'n_patterns': g.size(),
+            'mean_agreement': g['agreement'].mean(),
+            'median_agreement': g['agreement'].median(),
+            'frac_ge_thresh': g['agreement'].apply(lambda s: float((s >= threshold).mean())),
+        }).reset_index().sort_values('pattern_length')
+
+        # Longest length, counting up from the shortest, with mean agreement
+        # >= threshold (the contiguous stable range)
+        cut = None
+        for _, row in tab.iterrows():
+            if row['mean_agreement'] >= threshold:
+                cut = int(row['pattern_length'])
+            else:
+                break
+        suggested_max[direction] = cut
+        tab.insert(0, 'direction', direction)
+        tables.append(tab)
+
+    table = pd.concat(tables, ignore_index=True)
+
+    print("\n  Pattern-length agreement (share of the reference group sharing the reference pattern):")
+    print(table.to_string(index=False, float_format=lambda x: f"{x:.2f}"))
+    for direction, cut in suggested_max.items():
+        if cut is not None:
+            print(f"  Suggested PATTERN_MAX_LENGTH ({direction}) = {cut}  "
+                  f"(longest length from the shortest up with mean agreement >= {threshold})")
+        else:
+            print(f"  ({direction}) No length reaches the agreement threshold — "
+                  f"lower PATTERN_AGREEMENT_THRESHOLD or inspect the data.")
+
+    out_stem = file_stem.replace('summary_', 'patternlength_')
+    table.to_csv(save_dir / f"{out_stem}.csv", index=False)
+
+    directions = list(suggested_max)
+    fig, axes = plt.subplots(1, len(directions), figsize=(7 * len(directions), 4.5), squeeze=False)
+    for ax, direction in zip(axes[0], directions):
+        tab = table[table['direction'] == direction]
+        cut = suggested_max[direction]
+        ax.plot(tab['pattern_length'], tab['mean_agreement'], 'o-', label='mean')
+        ax.plot(tab['pattern_length'], tab['median_agreement'], 's--', alpha=0.6, label='median')
+        ax.axhline(threshold, color='r', ls=':', label=f'threshold = {threshold}')
+        if cut is not None:
+            ax.axvline(cut, color='g', ls=':', label=f'suggested max = {cut}')
+        ax.set_xlabel('pattern length (number of segments in path)')
+        ax.set_ylabel('cross-subject agreement\n(modal freq / n subjects)')
+        ax.set_title(f'Dominant-pattern stability vs length ({direction})\n{file_stem}.csv', fontsize=9)
+        ax.set_ylim(0, 1)
+        ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(save_dir / f"{out_stem}.png", dpi=200)
+    plt.close(fig)
+    print(f"  Saved: {out_stem}.csv / .png")
+
+    return table, suggested_max
 
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Main entry point
 # ──────────────────────────────────────────────────────────────────────────────
 
-def patterns_main(marker_list_affect, diagnosis, kinematics_list, task_names,
-                  tracking_systems, run, pd_on, base_path, result_base_path,
-                  full, correlation):
-    """Run the full pattern analysis pipeline.
+def _patterns_for_type(pattern_type, kinectome_cache, marker_list_affect, diagnosis,
+                       kinematics_list, task_names, tracking_systems, run, pd_on,
+                       base_path, result_base_path, full, correlation):
+    """Run the pattern analysis for one pattern type (see :func:`patterns_main`).
 
-    Loads kinectomes once, then for every (pattern_length, start_node):
-    1. Extracts each subject's strongest path (greedy max-weight traversal).
-    2. Finds the modal (most common) path in the reference group.
-    3. Scores that path on every subject in both groups.
-    4. Compares scores statistically per direction.
+    Loads the participant kinectomes (once; shared between pattern types via
+    ``kinectome_cache``), then for every (pattern_length, start_node):
 
-    Results are saved to a pickle. If the pickle already exists, computation
-    is skipped. The summary CSV is always regenerated from the pickle.
+    1. extracts each participant's pattern (``pattern_type``),
+    2. finds the reference group's modal pattern (per direction),
+    3. scores it on every participant of both groups,
+    4. compares the scores between groups, per direction.
+
+    Results are saved to a pickle and reused on the next run as long as the
+    analysis settings are unchanged; otherwise they are recomputed. The
+    summary CSV and the pattern-length agreement are always regenerated.
 
     Parameters
     ----------
+    pattern_type : str
+        One of the keys in ``_PATTERN_TYPE_SPEC``.
+    kinectome_cache : dict
+        Filled with the loaded kinectomes on first use and reused afterwards.
     marker_list_affect : list[str]
         Marker names in affected-side order.
     diagnosis : list[str]
@@ -679,7 +894,7 @@ def patterns_main(marker_list_affect, diagnosis, kinematics_list, task_names,
     kinematics_list : list[str]
         Kinematic types (e.g. ``['acc']``).
     task_names : list[str]
-        Tasks to include.
+        Tasks to load (``PATTERN_TASK`` must be one of them).
     tracking_systems : list[str]
         Tracking systems (e.g. ``['omc']``).
     run : list[str]
@@ -694,96 +909,126 @@ def patterns_main(marker_list_affect, diagnosis, kinematics_list, task_names,
         Use full combined-direction kinectomes.
     correlation : str
         Correlation method (e.g. ``'pears'``).
+
+    Returns
+    -------
+    dict
+        ``{(pattern_length, start_node, direction): result}``.
     """
     from config import (
+        EXCLUDE_MARKERS_BY_TASK,
+        GRAPH_WEIGHT_OFFSET,
+        MATCH_SUBJECTS_ACROSS_TASKS,
+        OUTLIER_IQR_K,
+        REMOVE_OUTLIERS,
+        PATTERN_AGREEMENT_THRESHOLD,
+        PATTERN_CORRECTION_METHODS,
+        PATTERN_MATRIX_TYPE,
+        PATTERN_MAX_LENGTH,
+        PATTERN_MIN_LENGTH,
         PATTERN_REFERENCE_GROUP,
         PATTERN_TASK,
-        PATTERN_DIRECTION,
-        PATTERN_MIN_LENGTH,
-        PATTERN_MAX_LENGTH,
-        PATTERN_TYPE,
-        PATTERN_MATRIX_TYPE,
-        KINECTOME_SAVE_PATH,
-        EXCLUDE_MARKERS_BY_TASK,
     )
 
     save_dir = Path(result_base_path) / 'patterns'
     save_dir.mkdir(parents=True, exist_ok=True)
 
-    # Direction handling: full kinectomes have a single 'full' matrix, directional
-    # ones have AP/ML/V. This drives the completeness filter, the per-direction
-    # statistical comparison, and the direction token in the output filename.
+    # Full kinectomes have a single 'full' matrix, directional ones AP/ML/V.
     analysis_directions = ['full'] if full else ['AP', 'ML', 'V']
-    # For the filename: full runs are labelled 'full'; directional runs keep the
-    # config-selected PATTERN_DIRECTION for backward-compatible names.
-    from config import PATTERN_DIRECTION as _CFG_PATTERN_DIRECTION
-    pattern_direction_token = 'full' if full else _CFG_PATTERN_DIRECTION
+    direction_token = 'full' if full else 'directional'
 
-    # Validate & label the requested pattern type up front.
-    if PATTERN_TYPE not in _PATTERN_TYPE_SPEC:
+    pattern_type_label = _PATTERN_TYPE_LABEL[pattern_type]
+
+    correction_methods = list(PATTERN_CORRECTION_METHODS)
+    unknown = [m for m in correction_methods if m not in _CORRECTION_METHODS]
+    if unknown or not correction_methods:
         raise ValueError(
-            f"config.PATTERN_TYPE = '{PATTERN_TYPE}' is not supported. "
-            f"Choose one of: {sorted(_PATTERN_TYPE_SPEC)}."
+            f"config.PATTERN_CORRECTION_METHODS = {PATTERN_CORRECTION_METHODS} is not valid. "
+            f"Choose one or more of: {list(_CORRECTION_METHODS)}."
         )
-    _PATTERN_TYPE_LABEL = {
-        'max_weight':     'highest (1st) weighted link',
-        'max_weight_2nd': '2nd highest weighted link',
-        'max_weight_3rd': '3rd highest weighted link',
-        'min_weight':     'lowest (weakest) weighted link',
-    }
-    pattern_type_label = _PATTERN_TYPE_LABEL[PATTERN_TYPE]
 
     pickle_path = save_dir / (
-            f"patterns_{PATTERN_TYPE}_{PATTERN_MATRIX_TYPE}_{PATTERN_REFERENCE_GROUP}_"
-            f"{PATTERN_TASK}_{pattern_direction_token}_{correlation}.pkl"
-        )
+        f"patterns_{pattern_type}_{PATTERN_MATRIX_TYPE}_{PATTERN_REFERENCE_GROUP}_"
+        f"{PATTERN_TASK}_{direction_token}_{correlation}.pkl"
+    )
 
-    # Effective markers (after task-specific exclusion) — needed in both branches.
-    # `effective_markers` is the BASE marker list passed to build_graph, which
-    # expands it internally to per-direction labels for full (2D) kinectomes.
+    # Effective markers after task-specific exclusion. This is the BASE marker
+    # list passed to build_graph, which expands it to per-direction labels for
+    # full (2D) kinectomes.
     exclude = EXCLUDE_MARKERS_BY_TASK.get(PATTERN_TASK, [])
     effective_markers = [m for m in marker_list_affect if m not in exclude]
 
-    # Start-node iteration set. For full kinectomes the graph nodes are the
-    # expanded per-direction labels ('head_AP', ...), so start nodes must be
-    # expanded too; for directional kinectomes the nodes are the base markers.
+    # Start nodes. For full kinectomes the graph nodes are the expanded
+    # per-direction labels ('head_AP', ...); for directional kinectomes they
+    # are the base markers.
     if full:
         start_nodes = [f"{m}_{d}" for m in effective_markers for d in ['AP', 'ML', 'V']]
     else:
         start_nodes = list(effective_markers)
 
-    # ── Load from pickle if it exists ────────────────────────────────────────
-    if pickle_path.exists():
-        print(f"Loading existing patterns from: {pickle_path.name}")
-        with open(pickle_path, 'rb') as fh:
-            all_results = pickle.load(fh)
-        print(f"  Loaded {len(all_results)} pattern combinations.")
+    # Settings that change the results but not the file name. If any differs
+    # from the saved results, they are recomputed.
+    settings = {
+        'format': 3,
+        'graph_weight_offset': GRAPH_WEIGHT_OFFSET,
+        'remove_outliers': REMOVE_OUTLIERS,
+        'outlier_iqr_k': OUTLIER_IQR_K,
+        'diagnosis': list(diagnosis),
+        'task_names': list(task_names),
+        'kinematics': list(kinematics_list),
+        'tracking_systems': list(tracking_systems),
+        'run': list(run),
+        'pd_on': list(pd_on),
+        'match_subjects_across_tasks': MATCH_SUBJECTS_ACROSS_TASKS,
+        'pattern_min_length': PATTERN_MIN_LENGTH,
+        'pattern_max_length': PATTERN_MAX_LENGTH,
+        'start_nodes': list(start_nodes),
+    }
 
-    else:
+    # ── Load saved results if they match the current settings ────────────────
+    all_results = None
+    if pickle_path.exists():
+        with open(pickle_path, 'rb') as fh:
+            saved = pickle.load(fh)
+        saved_settings = saved.get('settings') if isinstance(saved, dict) else None
+        if saved_settings == settings:
+            all_results = saved['results']
+            print(f"Loading existing patterns from: {pickle_path.name}")
+            print(f"  Loaded {len(all_results)} pattern combinations.")
+        else:
+            if saved_settings is None:
+                reason = "saved in an older format"
+            else:
+                changed = sorted(k for k in set(settings) | set(saved_settings)
+                                 if settings.get(k) != saved_settings.get(k))
+                reason = f"settings changed: {', '.join(changed)}"
+            print(f"Saved patterns in {pickle_path.name} are out of date ({reason}) — recomputing.")
+
+    if all_results is None:
         # ── Compute from scratch ──────────────────────────────────────────────
-        print("Pattern pickle not found — computing patterns...")
+        print("Computing patterns...")
         print(f"  Reference group : {PATTERN_REFERENCE_GROUP}")
         print(f"  Task            : {PATTERN_TASK}")
-        print(f"  Direction       : {PATTERN_DIRECTION}")
-        print(f"  Pattern type    : {PATTERN_TYPE}  ({pattern_type_label})")
-        print(f"  Pickle will be  : {pickle_path.name}")
+        print(f"  Kinectomes      : {'full' if full else 'directional (AP, ML, V)'}")
+        print(f"  Pattern type    : {pattern_type}  ({pattern_type_label})")
+        print(f"  Lengths         : {PATTERN_MIN_LENGTH}–{PATTERN_MAX_LENGTH}")
+        print(f"  Results file    : {pickle_path.name}")
         if exclude:
             print(f"  Excluding markers for {PATTERN_TASK}: {exclude}")
 
-        # Load kinectomes once — reused for all (length, start_node) combinations.
-        # calc_std_avg_matrices also re-matches group sizes per task based on
-        # who actually has kinectomes available.
-        print("  Loading kinectomes...")
-        result = calc_std_avg_matrices(
+        # Load kinectomes once — reused for all (length, start_node) combinations
+        # and for all pattern types.
+        if 'all_kinectomes' not in kinectome_cache:
+            print("  Loading kinectomes...")
+            kinectome_cache['all_kinectomes'], _, _, _ = calc_std_avg_matrices(
                 diagnosis, kinematics_list, task_names, tracking_systems, run,
                 pd_on, base_path, full, correlation
             )
-        # calc_std_avg_matrices returns 2 or 4 values depending on version
-        all_kinectomes = result[0]
-        marker_lists_per_task = result[1]
+        else:
+            print("  Using the kinectomes already loaded for the previous pattern type.")
+        all_kinectomes = kinectome_cache['all_kinectomes']
 
-        # Filter to the chosen task, keeping all three directions.
-        # Subjects without all three directions are excluded.
+        # Keep only PATTERN_TASK; participants without all directions are excluded.
         task_kinectomes = {}
         dropped_at_filter = {}
         for group in all_kinectomes:
@@ -793,7 +1038,6 @@ def patterns_main(marker_list_affect, diagnosis, kinematics_list, task_names,
                 if PATTERN_TASK not in sub_data:
                     dropped_at_filter[group].append(f"{sub_id}(no_task)")
                     continue
-                kept = False
                 for kin in sub_data[PATTERN_TASK]:
                     dirs = sub_data[PATTERN_TASK][kin]
                     present = [d for d in analysis_directions if dirs.get(d) is not None]
@@ -801,12 +1045,10 @@ def patterns_main(marker_list_affect, diagnosis, kinematics_list, task_names,
                         task_kinectomes[group][sub_id] = {
                             PATTERN_TASK: {kin: dirs}
                         }
-                        kept = True
                     else:
                         missing = [d for d in analysis_directions if d not in present]
                         dropped_at_filter[group].append(
                             f"{sub_id}(missing:{'/'.join(missing)})")
-                # (kept flag retained for clarity; no-op if already added)
 
         n_per_group = {g: len(task_kinectomes[g]) for g in task_kinectomes}
         print(f"  Subjects with all directions: {n_per_group}")
@@ -815,7 +1057,7 @@ def patterns_main(marker_list_affect, diagnosis, kinematics_list, task_names,
                 print(f"  ⚠ {group}: {len(dropped)} subject(s) dropped BEFORE "
                       f"scoring (incomplete directions/task): {', '.join(dropped)}")
 
-        # Determine group names
+        # Group names
         group_names  = list(all_kinectomes.keys())
         ref_group    = PATTERN_REFERENCE_GROUP
         other_groups = [g for g in group_names if g != ref_group]
@@ -834,22 +1076,18 @@ def patterns_main(marker_list_affect, diagnosis, kinematics_list, task_names,
 
                 subject_patterns = get_pattern_for_subject(
                     task_kinectomes, effective_markers, full,
-                    pattern_length, start_node, pattern_type=PATTERN_TYPE,
+                    pattern_length, start_node, pattern_type=pattern_type,
                     matrix_type=PATTERN_MATRIX_TYPE
                 )
 
-                group_patterns = get_avg_group_patterns(
-                    subject_patterns, pattern_length, start_node
-                )
+                group_patterns = get_avg_group_patterns(subject_patterns)
 
                 if not group_patterns:
                     continue
 
                 pattern_values_df = get_pattern_values_for_subjects(
                     task_kinectomes, group_patterns, full,
-                    effective_markers, result_base_path,
-                    pattern_length, start_node, save_csv=False,
-                    matrix_type=PATTERN_MATRIX_TYPE
+                    effective_markers, matrix_type=PATTERN_MATRIX_TYPE
                 )
 
                 if pattern_values_df.empty:
@@ -867,21 +1105,16 @@ def patterns_main(marker_list_affect, diagnosis, kinematics_list, task_names,
                         task=PATTERN_TASK,
                     )
                     if result is not None:
-                        result['pattern_type']       = PATTERN_TYPE
+                        ref_pattern = group_patterns.get(ref_group, {}).get(direction, {})
+                        result['pattern_type']       = pattern_type
                         result['pattern_type_label'] = pattern_type_label
-                        result['pattern_edges_raw'] = group_patterns.get(
-                            ref_group, {}
-                        ).get('edges', [])
-                        result['pattern_frequency'] = group_patterns.get(
-                            ref_group, {}
-                        ).get('frequency', 0)
-                        result['pattern_n_subjects'] = group_patterns.get(
-                            ref_group, {}
-                        ).get('n_subjects', 0)
+                        result['pattern_edges_raw']  = ref_pattern.get('edges', [])
+                        result['pattern_frequency']  = ref_pattern.get('frequency', 0)
+                        result['pattern_n_subjects'] = ref_pattern.get('n_subjects', 0)
                         all_results[(pattern_length, start_node, direction)] = result
 
         with open(pickle_path, 'wb') as fh:
-            pickle.dump(all_results, fh)
+            pickle.dump({'settings': settings, 'results': all_results}, fh)
         print(f"  Saved {len(all_results)} results to {pickle_path.name}")
 
     # ── Summary CSV (always regenerated) ─────────────────────────────────────
@@ -898,6 +1131,7 @@ def patterns_main(marker_list_affect, diagnosis, kinematics_list, task_names,
             except Exception:
                 effect_label = ''
 
+            p_raw = r.get('p_value', np.nan)
             g1 = r.get('subject_group1', 'g1')
             g2 = r.get('subject_group2', 'g2')
             rows.append({
@@ -916,15 +1150,12 @@ def patterns_main(marker_list_affect, diagnosis, kinematics_list, task_names,
                 'weakest_link_g2':   r.get('weakest_link_g2', ''),
                 'test_type':         r.get('test_type', ''),
                 'statistic':         r.get('statistic', ''),
-                'p_value_raw':       r.get('p_value', ''),
-                'p_value_bonf':      '',
-                'significant_raw':   r.get('p_value', 1.0) < 0.05,
-                'significant_bonf':  False,
-                'p_level_raw':       ('p<0.001' if r.get('p_value', 1) < 0.001
-                                      else 'p<0.01'  if r.get('p_value', 1) < 0.01
-                                      else 'p<0.05'  if r.get('p_value', 1) < 0.05
+                'p_value_raw':       p_raw,
+                'significant_raw':   p_raw < 0.05,
+                'p_level_raw':       ('p<0.001' if p_raw < 0.001
+                                      else 'p<0.01'  if p_raw < 0.01
+                                      else 'p<0.05'  if p_raw < 0.05
                                       else 'n.s.'),
-                'p_level_bonf':      '',
                 'effect_size':       effect,
                 'effect_label':      effect_label,
                 'normal_dist':       r.get('normal', ''),
@@ -935,31 +1166,29 @@ def patterns_main(marker_list_affect, diagnosis, kinematics_list, task_names,
                 f'{g1}_n':           r.get('g1_n', ''),
                 f'{g1}_n_total':     r.get('g1_n_total', ''),
                 f'{g1}_n_dropped':   r.get('g1_n_dropped', ''),
+                f'{g1}_n_outliers':  r.get('g1_n_outliers', ''),
                 f'{g2}_mean':        r.get('g2_mean', ''),
                 f'{g2}_std':         r.get('g2_std', ''),
                 f'{g2}_n':           r.get('g2_n', ''),
                 f'{g2}_n_total':     r.get('g2_n_total', ''),
                 f'{g2}_n_dropped':   r.get('g2_n_dropped', ''),
+                f'{g2}_n_outliers':  r.get('g2_n_outliers', ''),
             })
 
         summary_df = pd.DataFrame(rows)
 
-        # Bonferroni correction within same (pattern_length, direction)
-        # n = number of start nodes tested (after marker exclusion; expanded
-        # per-direction labels for full kinectomes)
-        n_start_nodes = len(start_nodes)
-        for (length, direction), grp_idx in summary_df.groupby(
-                ['pattern_length', 'direction']).groups.items():
-            p_raw  = summary_df.loc[grp_idx, 'p_value_raw'].astype(float)
-            p_bonf = (p_raw * n_start_nodes).clip(upper=1.0)
-            summary_df.loc[grp_idx, 'p_value_bonf']     = p_bonf.round(4)
-            summary_df.loc[grp_idx, 'significant_bonf'] = p_bonf < 0.05
-            summary_df.loc[grp_idx, 'p_level_bonf'] = p_bonf.apply(
-                lambda p: ('p<0.001' if p < 0.001
-                           else 'p<0.01'  if p < 0.01
-                           else 'p<0.05'  if p < 0.05
-                           else 'n.s.')
-            )
+        # Multiple-comparison correction within the same (pattern_length,
+        # direction): family = all start nodes tested (after marker exclusion;
+        # expanded per-direction labels for full kinectomes). Computed on the
+        # exact p-values; rounding happens only when the CSV is written.
+        summary_df = correct_within_families(summary_df, correction_methods, len(start_nodes))
+
+        # Corrected columns right after the uncorrected ones
+        method_cols = [f'{c}_{m}' for m in correction_methods
+                       for c in ('p_value', 'significant', 'p_level')]
+        base_cols = [c for c in summary_df.columns if c not in method_cols]
+        insert_at = base_cols.index('p_level_raw') + 1
+        summary_df = summary_df[base_cols[:insert_at] + method_cols + base_cols[insert_at:]]
 
         # Jaccard overlap between patterns of same (pattern_length, direction)
         edge_lookup = {
@@ -984,6 +1213,18 @@ def patterns_main(marker_list_affect, diagnosis, kinematics_list, task_names,
             summary_df.at[i, 'jaccard_overlap'] = bool(partners)
             summary_df.at[i, 'jaccard_partner'] = '; '.join(partners)
 
+        # Tag whether each pattern's path traverses an arm marker (elbow/wrist/
+        # hand). Only meaningful when arms are included (EXCLUDE_LIKE_TASK=None).
+        _arm = {'elbow', 'wrist', 'hand'}
+        def _involves_arm(pl, sn, d):
+            nodes = set()
+            for u, v in edge_lookup.get((pl, sn, d), []):
+                nodes.add(u); nodes.add(v)
+            return any(any(a in str(n) for a in _arm) for n in nodes)
+        summary_df['involves_arm'] = summary_df.apply(
+            lambda r: _involves_arm(r['pattern_length'], r['start_node'], r['direction']),
+            axis=1)
+
         summary_df = summary_df.sort_values(
             ['direction', 'pattern_length', 'p_value_raw']
         )
@@ -991,19 +1232,41 @@ def patterns_main(marker_list_affect, diagnosis, kinematics_list, task_names,
         csv_path = save_dir / (
             pickle_path.stem.replace('patterns_', 'summary_') + '.csv'
         )
-        summary_df.to_csv(csv_path, index=False)
+        csv_df = summary_df.copy()
+        for col in ['p_value_raw'] + [f'p_value_{m}' for m in correction_methods]:
+            csv_df[col] = csv_df[col].astype(float).round(4)
+        csv_df.to_csv(csv_path, index=False)
 
-        n_sig_raw  = summary_df['significant_raw'].sum()
-        n_sig_bonf = summary_df['significant_bonf'].sum()
+        # Number of significant patterns per correction method
+        comparison = correction_comparison_table(summary_df, correction_methods)
+        comparison_path = save_dir / (
+            pickle_path.stem.replace('patterns_', 'correction_comparison_') + '.csv'
+        )
+        comparison.to_csv(comparison_path, index=False)
+
         print(f"\n  Summary CSV : {csv_path.name}")
         print(f"  Total comparisons       : {len(summary_df)}")
-        print(f"  Significant uncorrected : {n_sig_raw}")
-        print(f"  Significant Bonferroni  : {n_sig_bonf}")
+        print(f"  Significant uncorrected : {int(summary_df['significant_raw'].sum())}")
+        for method in correction_methods:
+            print(f"  Significant {method:<12}: {int(summary_df[f'significant_{method}'].sum())}")
+        print(f"  Per direction and length: {comparison_path.name}")
+
+        # Arm vs non-arm breakdown of significant patterns (needs arms included)
+        arm_mask = summary_df['involves_arm']
+        for sig_col, label in ([('significant_raw', 'uncorrected')]
+                               + [(f'significant_{m}', m) for m in correction_methods]):
+            sig = summary_df[sig_col].astype(bool)
+            print(f"    {label}: {int((sig & arm_mask).sum())} arm-involving vs "
+                  f"{int((sig & ~arm_mask).sum())} non-arm "
+                  f"(of {int(arm_mask.sum())} arm / {int((~arm_mask).sum())} non-arm patterns)")
+        if not arm_mask.any():
+            print("    (no arm-involving patterns - arms are excluded? "
+                  "set EXCLUDE_LIKE_TASK=None to include them)")
 
         # ── Data-integrity check ─────────────────────────────────────────────
-        # With a fully-connected graph every retained comparison should use the
-        # full group n. Report any comparison where subjects were dropped, and
-        # the distribution of group sizes actually used.
+        # With a fully connected graph every retained comparison should use the
+        # full group n. Report any comparison where participants were dropped,
+        # and the distribution of group sizes actually used.
         g1c, g2c = f'{g1}_n', f'{g2}_n'
         dcols = [c for c in (f'{g1}_n_dropped', f'{g2}_n_dropped')
                  if c in summary_df.columns]
@@ -1040,14 +1303,452 @@ def patterns_main(marker_list_affect, diagnosis, kinematics_list, task_names,
         except Exception:
             pass
 
-        if n_sig_bonf > 0:
-            print("  Top results (Bonferroni):")
-            for _, row in summary_df[summary_df['significant_bonf']].head(5).iterrows():
+        main_method = correction_methods[0]
+        main_sig = summary_df[f'significant_{main_method}'].astype(bool)
+        if main_sig.any():
+            print(f"  Top results ({main_method}):")
+            for _, row in summary_df[main_sig].head(5).iterrows():
                 print(f"    len={int(row['pattern_length'])}, "
                       f"start={row['start_node']}, dir={row['direction']}: "
-                      f"p_bonf={row['p_value_bonf']:.4f}, "
+                      f"p_{main_method}={row[f'p_value_{main_method}']:.4f}, "
                       f"effect={row['effect_size']:.3f} ({row['effect_label']}), "
                       f"pattern={row['pattern_nodes']}, "
                       f"freq={row['pattern_frequency']}/{row['pattern_n_subjects']} subjects")
 
+        # ── Pattern-length agreement ─────────────────────────────────────────
+        pattern_length_agreement(summary_df, save_dir, csv_path.stem,
+                                 PATTERN_AGREEMENT_THRESHOLD)
+
     return all_results
+
+
+def patterns_main(marker_list_affect, diagnosis, kinematics_list, task_names,
+                  tracking_systems, run, pd_on, base_path, result_base_path,
+                  full, correlation):
+    """Run the pattern analysis (pipeline Step 3) for every ``PATTERN_TYPE``.
+
+    ``PATTERN_TYPE`` can be a single type or a list of types. Each type is
+    analysed separately (own results file, summary CSV and agreement table);
+    the kinectomes are loaded only once.
+
+    Parameters
+    ----------
+    marker_list_affect : list[str]
+        Marker names in affected-side order.
+    diagnosis : list[str]
+        Diagnosis column name(s) from the demographics file.
+    kinematics_list : list[str]
+        Kinematic types (e.g. ``['acc']``).
+    task_names : list[str]
+        Tasks to load (``PATTERN_TASK`` must be one of them).
+    tracking_systems : list[str]
+        Tracking systems (e.g. ``['omc']``).
+    run : list[str]
+        Medication states (e.g. ``['on']``).
+    pd_on : list[str]
+        PD subject IDs measured in ON state without run token in filename.
+    base_path : str or Path
+        Root data directory.
+    result_base_path : str or Path
+        Root results directory. Outputs go to ``result_base_path/patterns/``.
+    full : bool
+        Use full combined-direction kinectomes.
+    correlation : str
+        Correlation method (e.g. ``'pears'``).
+
+    Returns
+    -------
+    dict
+        ``{pattern_type: {(pattern_length, start_node, direction): result}}``.
+    """
+    from config import PATTERN_TYPE
+
+    pattern_types = _pattern_types(PATTERN_TYPE)
+    kinectome_cache = {}
+    results = {}
+    for pattern_type in pattern_types:
+        if len(pattern_types) > 1:
+            print(f"\n=== Pattern type: {pattern_type} ({_PATTERN_TYPE_LABEL[pattern_type]}) ===")
+        results[pattern_type] = _patterns_for_type(
+            pattern_type, kinectome_cache, marker_list_affect, diagnosis,
+            kinematics_list, task_names, tracking_systems, run, pd_on,
+            base_path, result_base_path, full, correlation
+        )
+    return results
+
+
+# =============================================================================
+# Paired, within-subject pattern comparison (e.g. walkStroop vs walkPreferred)
+# =============================================================================
+# Within-subject analogue of the between-group pattern test. For each reference
+# pattern (one per (pattern_length, start_node, direction) combination), each
+# subject's Path_Sum is scored in BOTH tasks and differenced within-subject
+# (task_a - task_b). The reference patterns are derived from
+# PATTERN_REFERENCE_GROUP on a single TEMPLATE task, so the same pattern is
+# evaluated in both conditions. Two tests:
+#   * omnibus sign-flip permutation test (does pattern strength change at all?),
+#     valid under dependence because it flips each subject's whole row of diffs;
+#   * per-pattern paired t-tests with BH-FDR, Cohen's dz and 95% CIs.
+# Requires the SAME subjects in both tasks (MATCH_SUBJECTS_ACROSS_TASKS) and
+# the SAME marker set (EXCLUDE_LIKE_TASK).
+
+def _signflip_omnibus(diff_flat, n_perms, rng):
+    """Paired omnibus sign-flip permutation test.
+
+    Statistic: sum over features (patterns) of the squared paired t-value.
+    Under the null hypothesis (no task effect), each subject's differences
+    are equally likely to be positive or negative, so the null distribution
+    is built by multiplying each subject's whole row of differences by a
+    random sign. The t-values (mean and SD) are recomputed for every
+    sign-flipped dataset.
+
+    Parameters
+    ----------
+    diff_flat : np.ndarray
+        ``(n_subjects, n_features)`` within-subject differences.
+    n_perms : int
+        Number of sign-flip permutations.
+    rng : np.random.Generator
+        Random number generator.
+
+    Returns
+    -------
+    p_value : float
+        ``(#{stat_perm >= stat_obs} + 1) / (n_perms + 1)``.
+    stat_obs : float
+        Observed statistic.
+    """
+    S = diff_flat.shape[0]
+    sd_e = diff_flat.std(0, ddof=1)
+    good = sd_e > 0
+    Dg = diff_flat[:, good]
+    if Dg.shape[1] == 0:
+        return 1.0, 0.0
+
+    # The sum of squares per feature does not change under sign flips, so the
+    # SD of a sign-flipped dataset follows from its mean alone.
+    sum_sq = np.sum(Dg ** 2, axis=0)
+
+    def _stat(mean):
+        """Sum of squared paired t-values for the given feature means."""
+        var = (sum_sq - S * mean ** 2) / (S - 1)
+        t2 = np.divide(S * mean ** 2, var, out=np.full_like(mean, np.inf), where=var > 0)
+        return np.sum(t2, axis=-1)
+
+    stat_obs = float(_stat(Dg.mean(0)))
+    count, done, batch = 0, 0, 1000
+    while done < n_perms:
+        b = min(batch, n_perms - done)
+        signs = rng.choice([-1.0, 1.0], size=(b, S))
+        perm_mean = (signs @ Dg) / S                # (b, n_features)
+        count += int(np.sum(_stat(perm_mean) >= stat_obs))
+        done += b
+    return (1 + count) / (n_perms + 1), stat_obs
+
+
+def _filter_task_structure(all_kinectomes, keep_tasks, analysis_directions):
+    """Keep only subjects that have EVERY task in keep_tasks with all
+    analysis_directions present; structure restricted to those tasks (one
+    kinematic per task)."""
+    out = {}
+    for group in all_kinectomes:
+        out[group] = {}
+        for sub_id, sub_data in all_kinectomes[group].items():
+            ok, sub_out = True, {}
+            for t in keep_tasks:
+                if t not in sub_data:
+                    ok = False
+                    break
+                chosen = None
+                for kin, dirs in sub_data[t].items():
+                    if all(dirs.get(d) is not None for d in analysis_directions):
+                        chosen = (kin, dirs)
+                        break
+                if chosen is None:
+                    ok = False
+                    break
+                sub_out[t] = {chosen[0]: chosen[1]}
+            if ok:
+                out[group][sub_id] = sub_out
+    return out
+
+
+def _plot_pattern_diff_bars(feat_rows, title, path, top_n=25):
+    """Horizontal bar chart of the top-N patterns by |dz| with 95% CIs.
+
+    feat_rows: list of dicts with keys mean_diff, ci_lo, ci_hi, cohens_dz,
+    significant_fdr, length, start_node, pattern.
+    """
+    import matplotlib.pyplot as plt
+    rows = sorted(feat_rows, key=lambda r: abs(r['cohens_dz']), reverse=True)[:top_n]
+    if not rows:
+        return
+    rows = rows[::-1]  # largest at top
+    y = np.arange(len(rows))
+    means = [r['mean_diff'] for r in rows]
+    lo = [r['mean_diff'] - r['ci_lo'] for r in rows]
+    hi = [r['ci_hi'] - r['mean_diff'] for r in rows]
+    colors = ['#c1121f' if r['significant_fdr'] else '#8d99ae' for r in rows]
+    fig, ax = plt.subplots(figsize=(8, max(4, len(rows) * 0.32)))
+    ax.barh(y, means, xerr=[lo, hi], color=colors, ecolor='#333333',
+            capsize=2, height=0.7)
+    ax.axvline(0, color='k', lw=0.8)
+    ax.set_yticks(y)
+    ax.set_yticklabels(
+        [f"len{r['length']} {r['start_node']}: {r.get('pattern', '')}"[:70]
+         for r in rows],
+        fontsize=5)
+    ax.set_xlabel('mean within-subject Δ Path_Sum (task_a − task_b)')
+    ax.set_title(title, fontsize=9)
+    ax.text(0.99, 0.01, 'red = FDR-significant', transform=ax.transAxes,
+            ha='right', va='bottom', fontsize=6, color='#c1121f')
+    fig.tight_layout(); fig.savefig(path, dpi=200); plt.close(fig)
+
+
+def compare_patterns_between_tasks(marker_list_affect, diagnosis, kinematics_list,
+                                   task_names, tracking_systems, run, pd_on,
+                                   base_path, result_base_path, full, correlation,
+                                   task_a, task_b, template_task, n_permutations,
+                                   random_seed):
+    """Paired within-subject comparison of pattern strength: task_a vs task_b.
+
+    Runs once per type in ``PATTERN_TYPE`` (a single type or a list).
+
+    Contrast is (task_a - task_b) in Path_Sum, paired within each subject, for
+    reference patterns derived from PATTERN_REFERENCE_GROUP on ``template_task``
+    (default task_b, i.e. patterns of the baseline condition), separately per
+    direction. For each cohort (each diagnosis group and a pooled cohort) it
+    runs a sign-flip omnibus test (:func:`_signflip_omnibus`) and per-pattern
+    paired t-tests (BH-FDR), saving CSVs and a top-|dz| bar plot under
+    ``result_base_path/pattern_task_comparison/``.
+
+    Parameters
+    ----------
+    marker_list_affect, diagnosis, kinematics_list, task_names,
+    tracking_systems, run, pd_on, base_path, full, correlation :
+        See :func:`patterns_main`.
+    result_base_path : str or Path
+        Root results directory.
+    task_a, task_b : str
+        Tasks to contrast (both in ``task_names``, same marker set).
+    template_task : str or None
+        Task whose reference patterns are used (``task_a`` or ``task_b``;
+        None = ``task_b``) — ``PATTERN_TASK_TEMPLATE``.
+    n_permutations : int
+        Number of sign-flip permutations for the omnibus test
+        (``TASK_COMPARE_N_PERMUTATIONS``).
+    random_seed : int
+        Seed of the permutation generator (``TASK_COMPARE_SEED``).
+    """
+    from config import (
+        PATTERN_REFERENCE_GROUP, PATTERN_TYPE, PATTERN_MATRIX_TYPE,
+        PATTERN_MIN_LENGTH, PATTERN_MAX_LENGTH, EXCLUDE_MARKERS_BY_TASK,
+        OUTLIER_IQR_K, REMOVE_OUTLIERS,
+    )
+
+    pattern_types = _pattern_types(PATTERN_TYPE)
+
+    if template_task is None:
+        template_task = task_b
+    for t in (task_a, task_b):
+        if t not in task_names:
+            raise ValueError(
+                f"compare_patterns_between_tasks: '{t}' is not in TASK_NAMES {task_names}.")
+    if template_task not in (task_a, task_b):
+        raise ValueError(
+            f"template_task='{template_task}' must be either task_a ('{task_a}') "
+            f"or task_b ('{task_b}').")
+
+    # Marker-set guard: both tasks must use identical markers for a paired diff.
+    exa = EXCLUDE_MARKERS_BY_TASK.get(task_a, [])
+    exb = EXCLUDE_MARKERS_BY_TASK.get(task_b, [])
+    if sorted(exa) != sorted(exb):
+        raise ValueError(
+            f"Marker exclusion differs between tasks: '{task_a}' excludes {sorted(exa)}, "
+            f"'{task_b}' excludes {sorted(exb)}. A paired difference needs identical "
+            f"markers — set EXCLUDE_LIKE_TASK in config so both tasks use the same set.")
+    effective_markers = [m for m in marker_list_affect if m not in exa]
+
+    analysis_directions = ['full'] if full else ['AP', 'ML', 'V']
+    if full:
+        start_nodes = [f"{m}_{d}" for m in effective_markers for d in ['AP', 'ML', 'V']]
+    else:
+        start_nodes = list(effective_markers)
+
+    out_dir = Path(result_base_path) / 'pattern_task_comparison'
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    print("\n" + "=" * 68)
+    print(f"PAIRED PATTERN COMPARISON: {task_a} - {task_b}  "
+          f"(types={', '.join(pattern_types)}, matrix={PATTERN_MATRIX_TYPE}, template={template_task})")
+    print("=" * 68)
+
+    # Load kinectomes once (both tasks, matched subjects/markers via config flags).
+    all_kinectomes, _, _, _ = calc_std_avg_matrices(
+        diagnosis, kinematics_list, task_names, tracking_systems, run,
+        pd_on, base_path, full, correlation)
+
+    both = _filter_task_structure(all_kinectomes, [task_a, task_b], analysis_directions)
+    template = _filter_task_structure(all_kinectomes, [template_task], analysis_directions)
+    # Keep the template roster identical to the paired set.
+    for g in list(template.keys()):
+        template[g] = {s: v for s, v in template[g].items() if s in both.get(g, {})}
+
+    n_both = {g: len(both[g]) for g in both}
+    print(f"  Paired subjects (both tasks, all directions): {n_both}")
+    if sum(n_both.values()) == 0:
+        print("  No subjects have both tasks — nothing to compare.")
+        print("=" * 68 + "\n")
+        return None
+
+    kin = kinematics_list[0]
+
+    for pattern_type in pattern_types:
+        tag = f"{task_a}-vs-{task_b}_{pattern_type}_{PATTERN_MATRIX_TYPE}_{correlation}"
+        print(f"\n  --- Pattern type: {pattern_type} ({_PATTERN_TYPE_LABEL[pattern_type]}) ---")
+
+        # For each (length, start_node): derive ref pattern on template, score both tasks.
+        diff_records = []   # direction, length, start, pattern_name, group, subject, diff
+        total = (PATTERN_MAX_LENGTH - PATTERN_MIN_LENGTH + 1) * len(start_nodes)
+        done = 0
+        for length in range(PATTERN_MIN_LENGTH, PATTERN_MAX_LENGTH + 1):
+            for start in start_nodes:
+                done += 1
+                if done % 50 == 0:
+                    print(f"  Progress: {done}/{total} combinations...")
+
+                subj_patterns = get_pattern_for_subject(
+                    template, effective_markers, full, length, start,
+                    pattern_type=pattern_type, matrix_type=PATTERN_MATRIX_TYPE)
+                gp = get_avg_group_patterns(subj_patterns)
+                ref = gp.get(PATTERN_REFERENCE_GROUP)
+                if not ref:
+                    continue
+
+                pv = get_pattern_values_for_subjects(
+                    both, {PATTERN_REFERENCE_GROUP: ref}, full,
+                    effective_markers, matrix_type=PATTERN_MATRIX_TYPE)
+                if pv.empty:
+                    continue
+
+                for direction in analysis_directions:
+                    sub = pv[(pv['Direction'] == direction) & (pv['Kinematics'] == kin)]
+                    a = sub[sub['Task'] == task_a].set_index('Subject')
+                    b = sub[sub['Task'] == task_b].set_index('Subject')
+                    common = a.index.intersection(b.index)
+                    for s in common:
+                        pa, pb = a.loc[s, 'Path_Sum'], b.loc[s, 'Path_Sum']
+                        if pd.isna(pa) or pd.isna(pb):
+                            continue
+                        diff_records.append({
+                            'direction': direction, 'length': length, 'start': start,
+                            'pattern': a.loc[s, 'Pattern'],
+                            'group': a.loc[s, 'Subject_Group'],
+                            'subject': s, 'diff': float(pa - pb),
+                        })
+
+        if not diff_records:
+            print("  No paired Path_Sum values could be formed (patterns missing in one "
+                  "task for all subjects).")
+            continue
+
+        diff_df = pd.DataFrame(diff_records)
+        diff_df['feature'] = (diff_df['direction'] + '|len' + diff_df['length'].astype(str)
+                              + '|' + diff_df['start'])
+        feat_name = diff_df.drop_duplicates('feature').set_index('feature')['pattern'].to_dict()
+        feat_meta = (diff_df.drop_duplicates('feature')
+                     .set_index('feature')[['direction', 'length', 'start']].to_dict('index'))
+
+        groups_present = sorted(diff_df['group'].unique())
+        subject_group = diff_df.drop_duplicates('subject').set_index('subject')['group'].to_dict()
+        cohorts = {g: diff_df[diff_df['group'] == g] for g in groups_present}
+        cohorts['Pooled'] = diff_df
+        rng = np.random.default_rng(random_seed)
+
+        omnibus_rows = []
+        for cohort, cdf in cohorts.items():
+            pivot = cdf.pivot_table(index='subject', columns='feature',
+                                    values='diff', aggfunc='mean')
+
+            # ── Per-pattern paired tests (each pattern uses its available pairs) ──
+            feat_rows = []
+            pvals, pidx = [], []
+            for feat in pivot.columns:
+                col = pivot[feat].dropna()
+                n_outliers = 0
+                if REMOVE_OUTLIERS:
+                    # Outliers of the within-subject differences, within each group
+                    kept = []
+                    for grp in sorted({subject_group[sub] for sub in col.index}):
+                        v = col[[subject_group[sub] == grp for sub in col.index]]
+                        keep = iqr_keep_mask(v.values, OUTLIER_IQR_K)
+                        n_outliers += int((~keep).sum())
+                        kept.append(v[keep])
+                    col = pd.concat(kept) if kept else col
+                vals = col.values
+                if len(vals) < 3:
+                    continue
+                m = float(np.mean(vals))
+                sd = float(np.std(vals, ddof=1))
+                dz = m / sd if sd > 0 else 0.0
+                t_stat, p = stats.ttest_1samp(vals, 0.0)
+                se = sd / np.sqrt(len(vals)) if sd > 0 else 0.0
+                tcrit = stats.t.ppf(0.975, len(vals) - 1)
+                row = {
+                    'cohort': cohort, 'feature': feat, 'pattern': feat_name.get(feat, ''),
+                    'direction': feat_meta[feat]['direction'], 'length': feat_meta[feat]['length'],
+                    'start_node': feat_meta[feat]['start'], 'n_pairs': len(vals),
+                    'n_outliers': n_outliers,
+                    'mean_diff': m, 'ci_lo': m - tcrit * se, 'ci_hi': m + tcrit * se,
+                    'cohens_dz': dz, 't': float(t_stat), 'p': float(p),
+                }
+                feat_rows.append(row)
+                pvals.append(p); pidx.append(len(feat_rows) - 1)
+
+            if pvals:
+                _, p_fdr, _, _ = multipletests(pvals, method='fdr_bh')
+                for k, idx in enumerate(pidx):
+                    feat_rows[idx]['p_fdr'] = float(p_fdr[k])
+                    feat_rows[idx]['significant_fdr'] = bool(p_fdr[k] < 0.05)
+            n_sig = sum(r.get('significant_fdr', False) for r in feat_rows)
+
+            # ── Omnibus sign-flip on the complete subject × pattern block ────────
+            # (all participants: a multivariate test, no outlier removal)
+            complete_cols = [c for c in pivot.columns if pivot[c].notna().all()]
+            block = pivot[complete_cols].dropna(how='any') if complete_cols else pivot.iloc[:0, :0]
+            if block.shape[0] >= 3 and block.shape[1] >= 1:
+                p_omni, stat_obs = _signflip_omnibus(block.values, n_permutations, rng)
+                omni_desc = (f"omnibus p={p_omni:.4f} on {block.shape[0]} subj × "
+                             f"{block.shape[1]} complete patterns")
+            else:
+                p_omni, stat_obs = float('nan'), float('nan')
+                omni_desc = (f"omnibus skipped (complete block "
+                             f"{block.shape[0]}×{block.shape[1]}, need >=3 subj & >=1 pattern)")
+
+            mean_abs_dz = float(np.mean([abs(r['cohens_dz']) for r in feat_rows])) if feat_rows else float('nan')
+            max_abs_dz = float(np.max([abs(r['cohens_dz']) for r in feat_rows])) if feat_rows else float('nan')
+            print(f"  [{cohort:>10}] {omni_desc} | tested patterns={len(feat_rows)} | "
+                  f"FDR-sig={n_sig} | mean|dz|={mean_abs_dz:.3f} max|dz|={max_abs_dz:.3f}")
+
+            omnibus_rows.append({
+                'cohort': cohort, 'omnibus_stat': stat_obs, 'omnibus_p': p_omni,
+                'n_subjects_omnibus': int(block.shape[0]),
+                'n_patterns_omnibus': int(block.shape[1]),
+                'n_patterns_tested': len(feat_rows), 'n_sig_fdr': int(n_sig),
+                'mean_abs_dz': mean_abs_dz, 'max_abs_dz': max_abs_dz,
+            })
+
+            if feat_rows:
+                pd.DataFrame(feat_rows).sort_values('p_fdr').to_csv(
+                    out_dir / f"patterncmp_features_{cohort}_{tag}.csv", index=False)
+                _plot_pattern_diff_bars(
+                    feat_rows,
+                    f"{cohort}: {task_a} − {task_b} pattern strength (top |dz|)",
+                    out_dir / f"patterncmp_top_{cohort}_{tag}.png")
+
+        if omnibus_rows:
+            pd.DataFrame(omnibus_rows).to_csv(
+                out_dir / f"patterncmp_omnibus_{tag}.csv", index=False)
+            print(f"\nSaved paired pattern-comparison results to: {out_dir}")
+
+    print("=" * 68 + "\n")

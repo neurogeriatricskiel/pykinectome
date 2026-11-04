@@ -8,16 +8,15 @@ statistical tests, and tests sex distribution with chi-square.
 Only subjects who have kinectomes available for the specified task are included
 — matching the groups used in the actual analysis.
 
-Usage (in main.py):
-    from src.data_utils.demographics_statistics import compare_group_demographics
-    compare_group_demographics(DIAGNOSIS, TASK_NAMES, RESULT_BASE_PATH)
+Run from main.py (``RUN_DEMOGRAPHICS``). Demographic characteristics are
+described, not analysed, so no outliers are removed here.
 """
 
-import pandas as pd
-import numpy as np
 from pathlib import Path
+
+import numpy as np
+import pandas as pd
 from scipy import stats
-from statsmodels.stats.multitest import multipletests
 
 
 def compare_group_demographics(diagnosis, task_names, result_base_path):
@@ -30,6 +29,8 @@ def compare_group_demographics(diagnosis, task_names, result_base_path):
     Continuous variables (age, height, weight, BMI):
         Shapiro-Wilk normality test per group. If both normal → independent
         t-test + Cohen's d. Otherwise → Mann-Whitney U + rank-biserial r.
+        Effects: positive = clinical group larger. BMI is computed from height
+        and weight if the file has no ``bmi`` column.
 
     Categorical variable (sex):
         Chi-square test (or Fisher's exact if any cell < 5).
@@ -47,7 +48,6 @@ def compare_group_demographics(diagnosis, task_names, result_base_path):
     from config import DEMOGRAPHICS_PATH
     from src.data_utils.groups import get_matched_groups_for_task
 
-
     save_dir = Path(result_base_path) / 'demographics'
     save_dir.mkdir(parents=True, exist_ok=True)
 
@@ -56,6 +56,10 @@ def compare_group_demographics(diagnosis, task_names, result_base_path):
         demo = pd.read_csv(DEMOGRAPHICS_PATH)
     else:
         demo = pd.read_excel(DEMOGRAPHICS_PATH)
+
+    # BMI from height (cm) and weight (kg) if not in the file
+    if 'bmi' not in demo.columns and {'height', 'weight'} <= set(demo.columns):
+        demo['bmi'] = demo['weight'] / (demo['height'] / 100) ** 2
 
     # Build pp-format ID column for matching
     demo['pp_id'] = demo['id'].apply(
@@ -104,20 +108,6 @@ def compare_group_demographics(diagnosis, task_names, result_base_path):
             if len(d1) < 3 or len(d2) < 3:
                 continue
 
-            # Compute BMI on the fly if column missing
-            if col == 'bmi' and 'bmi' not in demo.columns:
-                if 'height' in demo.columns and 'weight' in demo.columns:
-                    g1 = g1.copy()
-                    g2 = g2.copy()
-                    g1['bmi'] = g1['weight'] / (g1['height'] / 100) ** 2
-                    g2['bmi'] = g2['weight'] / (g2['height'] / 100) ** 2
-                else:
-                    continue
-
-            # Skip UPDRS for controls (they won't have scores — just skip silently)
-            if col == 'updrs_3_total' and col not in g1.columns:
-                continue
-
             _, p_norm1 = stats.shapiro(d1)
             _, p_norm2 = stats.shapiro(d2)
             normal = (p_norm1 > 0.05) and (p_norm2 > 0.05)
@@ -135,7 +125,8 @@ def compare_group_demographics(diagnosis, task_names, result_base_path):
             else:
                 stat, p = stats.mannwhitneyu(d1, d2, alternative='two-sided')
                 test = "Mann-Whitney U"
-                effect = 1 - (2 * stat) / (len(d1) * len(d2))
+                # scipy's U is the U of d1, so r = 2U/(n1*n2) - 1 (positive = clinical larger)
+                effect = (2 * stat) / (len(d1) * len(d2)) - 1
                 effect_label = 'rank-biserial r'
 
             rows.append({

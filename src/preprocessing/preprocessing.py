@@ -1,77 +1,72 @@
 """
-preprocessing.py — Main preprocessing pipeline for motion capture data.
-========================================================================
+preprocessing.py — Preprocessing chain for motion capture data.
+================================================================
 
-Applies the full preprocessing chain to raw motion capture data for one
-subject/task/run, returning data ready for kinectome computation.
+Applies the full preprocessing chain to the raw motion capture data of one
+subject/task/run and returns data ready for kinectome computation.
 
-The trimming step (cropping to the active walking window) supports two modes
-controlled by ``config.TRIM_MODE``:
+The trimming step (cropping to the active walking window) has two modes,
+set by ``TRIM_MODE`` in ``config.py``:
 
-``"cone"`` (default for BIDS/OMC data)
-    The active window is detected automatically from the walkway cone markers
-    in the raw data using the Bonci et al. (2022) algorithm.  The cone marker
-    columns are then dropped.  Use this when your data contains physical
-    start/end markers that define the valid gait period.
+``"cone"``
+    The walking window is detected from the walkway cone markers in the raw
+    data (Bonci et al. 2022). The cone marker columns are dropped afterwards.
 
 ``"none"``
-    No trimming is applied.  The full recording is used as-is.  Use this
-    when your data is already cropped to the walking period, or when you
-    want to analyse the entire recording.
+    No trimming; the full recording is used as-is.
 
 To add a custom trimming strategy (e.g. based on force plates or a trigger
-channel), implement it in ``trim_data.py`` and add a new mode string here.
+channel), implement it in ``trim_data.py`` and add a new mode string there.
 """
 
-from src.preprocessing import align, differentiation, filter, interpolate, trim_data
-from src.data_utils.detect_gait_events import detect_events_from_dataframe
-import numpy as np
+from src.preprocessing import align, differentiation, interpolate, trim_data
 
 
 def all_preprocessing(data, sub_id, task_name, run, tracksys, kinematics, fs,
                       frame_start=None, frame_end=None):
     """Apply the full preprocessing chain to raw motion capture data.
 
-    Steps applied in order:
-    1. Trim to the active walking window (mode controlled by ``TRIM_MODE``).
-    2. Remove long NaN streaks at the boundaries.
-    3. Reduce marker cluster dimensions (multi-marker clusters → single point).
-    4. Gap-fill and filter (OMC only).
-    5. Rotate data so the x-axis aligns with the walking direction (PCA).
+    Steps, in order:
+
+    1. Trim to the active walking window (mode set by ``TRIM_MODE``).
+    2. Check for long NaN streaks.
+    3. Reduce multi-marker clusters to single points.
+    4. Gap-fill and low-pass filter (OMC only).
+    5. Rotate so the x-axis aligns with the walking direction (PCA, OMC only).
     6. Differentiate position to velocity or acceleration (if requested).
 
     Parameters
     ----------
     data : pd.DataFrame
-        Raw motion capture data as loaded from disk.  For ``TRIM_MODE="cone"``,
-        must contain walkway cone marker columns (``start_1/2``, ``end_1/2``).
+        Raw motion capture data as loaded from disk. For ``TRIM_MODE="cone"``
+        it must contain the walkway cone marker columns (``start_1/2``,
+        ``end_1/2``).
     sub_id : str
-        Subject identifier (e.g. ``'pp065'``).  Used for logging and
-        per-subject preprocessing parameters.
+        Subject identifier (e.g. ``'pp065'``), used for logging.
     task_name : str
-        Task name (e.g. ``'walkStroop'``).
-    run : str
-        Run condition (``'on'`` or ``'off'``).
+        Task name (e.g. ``'walkStroop'``), used for logging.
+    run : str or None
+        Run condition (``'on'``, ``'off'`` or ``None``), used for logging.
     tracksys : str
-        Tracking system (e.g. ``'omc'``).  Determines which preprocessing
-        steps are applied (currently gap-filling and rotation are OMC-only).
+        Tracking system (e.g. ``'omc'``). Gap-filling and rotation are
+        applied to OMC data only.
     kinematics : str
-        Signal type for kinectome computation: ``'pos'``, ``'vel'``, or ``'acc'``.
+        Signal for kinectome computation: ``'pos'``, ``'vel'`` or ``'acc'``.
     fs : float
         Sampling frequency in Hz.
+    frame_start, frame_end : int, optional
+        Walkway gate bounds already found during gait event detection. When
+        given, trimming reuses them instead of detecting them again.
 
     Returns
     -------
     pd.DataFrame or None
-        Preprocessed data ready for kinectome computation, or ``None`` if
-        any step fails (e.g. missing markers, too many NaNs).
+        Preprocessed data, or ``None`` if any step fails (e.g. missing
+        markers).
     """
-
     from config import TRIM_MODE
 
     # ── Step 1: Trim to active walking window ─────────────────────────────────
-    # If frame_start/frame_end were already detected (from event detection),
-    # pass them directly to avoid running find_walkway_bounds a second time.
     trimmed_data = trim_data.trim_to_walking_window(
         data, sub_id, task_name, run, mode=TRIM_MODE, fs=fs,
         frame_start=frame_start, frame_end=frame_end
@@ -80,8 +75,8 @@ def all_preprocessing(data, sub_id, task_name, run, tracksys, kinematics, fs,
     if trimmed_data is None or trimmed_data.empty:
         return None
 
-    # ── Step 2: Remove long NaN streaks ──────────────────────────────────────
-    trimmed_data, nan_idx = trim_data.remove_long_nans(
+    # ── Step 2: Long NaN streaks ──────────────────────────────────────────────
+    trimmed_data, _ = trim_data.remove_long_nans(
         trimmed_data, sub_id, task_name, run
     )
 
@@ -96,11 +91,11 @@ def all_preprocessing(data, sub_id, task_name, run, tracksys, kinematics, fs,
 
     # ── Step 4: Gap-fill and filter (OMC only) ────────────────────────────────
     if tracksys == 'omc':
+        # fc        = cut-off frequency (Hz) of the Butterworth low-pass filter
+        # threshold = maximum gap length (frames) that is filled
         interpolated_data = interpolate.fill_gaps(
             reduced_data, sub_id, task_name, fc=6, threshold=271
         )
-        # fc = cut-off for the Butterworth filter
-        # threshold = maximum allowed gap length in frames
 
         # ── Step 5: Rotate so x-axis aligns with walking direction (PCA) ──────
         rotated_data = align.rotate_data(interpolated_data, sub_id, task_name)

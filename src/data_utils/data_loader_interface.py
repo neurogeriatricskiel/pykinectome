@@ -2,18 +2,13 @@
 data_loader_interface.py — Abstract base class for data loading.
 ================================================================
 
-To use pykinectome with your own data structure, create a subclass of
-``DataLoader`` and implement the two abstract methods below.  Then point
-``config.py`` at your class by setting ``DATA_LOADER_CLASS``.
+The pipeline loads raw motion data through a ``DataLoader``. The default is
+``BIDSDataLoader`` (``bids_data_loader.py``). To use pykinectome with a
+different data structure, subclass ``DataLoader``, implement
+``load_raw_data``, and use your class in ``calculate_all_kinectomes``
+(``src/kinectome.py``) in place of ``BIDSDataLoader``.
 
-Example
--------
-In ``config.py``::
-
-    from src.data_utils.my_loader import MyDataLoader
-    DATA_LOADER_CLASS = MyDataLoader
-
-Your loader class (``src/data_utils/my_loader.py``)::
+Example (``src/data_utils/my_loader.py``)::
 
     from src.data_utils.data_loader_interface import DataLoader
     import pandas as pd
@@ -21,52 +16,39 @@ Your loader class (``src/data_utils/my_loader.py``)::
     class MyDataLoader(DataLoader):
 
         def load_raw_data(self, sub_id, task_name, tracksys, run):
-            # Load however your data is structured and return a DataFrame
-            path = self.base_path / sub_id / f"{task_name}.tsv"
+            path = self.raw_data_path / sub_id / f"{task_name}.tsv"
             return pd.read_csv(path, sep='\\t')
-
-        def get_trim_indices(self, data, sub_id, task_name, run):
-            # Return (start_frame, stop_frame) as integers.
-            # If your data is already trimmed, return (0, len(data)).
-            return 0, len(data)
 
 The contract
 ------------
-``load_raw_data`` must return a ``pd.DataFrame`` where:
-  - Rows are time samples at the sampling rate defined in ``config.FS``.
-  - Columns follow the naming convention ``<marker>_POS_<x|y|z>``.
-  - NaN is used for missing/occluded samples.
+``load_raw_data`` must return a ``pd.DataFrame`` (or ``None`` if no data
+exist for the requested combination) where:
 
-``get_trim_indices`` must return a tuple ``(start_frame, stop_frame)`` of
-integer frame indices (0-based) defining the active walking window within the
-raw data.  The pipeline crops the data to ``data[start:stop]`` before
-preprocessing.
+- rows are time samples at the sampling rate ``config.FS``;
+- columns follow the naming convention ``<marker>_POS_<x|y|z>``;
+- NaN marks missing/occluded samples.
 
-Both methods receive ``sub_id``, ``task_name``, ``tracksys``, and ``run``
-so they can construct whatever file paths or queries your data format requires.
-If your data has no concept of ``tracksys`` or ``run``, simply ignore those
-parameters in your implementation.
+The method receives ``sub_id``, ``task_name``, ``tracksys`` and ``run`` so
+it can build whatever file paths or queries your data format requires. If
+your data has no concept of ``tracksys`` or ``run``, ignore those
+parameters.
 """
 
 from abc import ABC, abstractmethod
 from pathlib import Path
+
 import pandas as pd
 
 
 class DataLoader(ABC):
     """Abstract base class defining the data loading interface.
 
-    Subclass this and implement :meth:`load_raw_data` and
-    :meth:`get_trim_indices` to plug your own data format into the pipeline.
-
     Parameters
     ----------
     base_path : Path or str
-        Root directory of your dataset.  Passed in automatically from
-        ``config.BASE_PATH``.
+        Root directory of the dataset (``config.BASE_PATH``).
     raw_data_path : Path or str
-        Root directory of your raw data files.  Passed in automatically from
-        ``config.RAW_DATA_PATH``.
+        Root directory of the raw data files (``config.RAW_DATA_PATH``).
     """
 
     def __init__(self, base_path: Path, raw_data_path: Path):
@@ -96,5 +78,3 @@ class DataLoader(ABC):
             ``None`` if no data is available for this combination.
         """
         ...
-
-

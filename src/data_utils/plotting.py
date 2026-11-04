@@ -8,11 +8,10 @@ import scipy.cluster.hierarchy as sch
 from scipy.spatial.distance import squareform, pdist
 import networkx as nx
 import os
-from src.data_utils.permutation import expand_marker_list
+from src.data_utils.data_loader import expand_marker_list, load_kinectomes
 from matplotlib.patches import Rectangle
 from tqdm import tqdm
 import matplotlib.gridspec as gridspec
-from src import kinectome_characteristics
 
 
 def plot_avg_matrices(avg_group1, avg_group2, group1, group2, marker_list, task, direction, matrix_type, result_base_path, rho, p_value, suptitle, figname):
@@ -734,7 +733,8 @@ def plot_difference_distributions(avg_matrices, tasks, kinematics, directions):
     return fig
 
 #used in centrality analysis
-def plot_community_nodal_strength(df, consensus_communities, results, save_dir="./plots"):
+def plot_community_nodal_strength(df, consensus_communities, results, save_dir="./plots",
+                                  conditions=None, correction_method="fdr_bh", y_limits=(0, 35)):
     """
     Create plots showing nodal strength by community, with separate subplots for each segment
     within the community, showing all speeds and groups, including statistical significance.
@@ -749,6 +749,16 @@ def plot_community_nodal_strength(df, consensus_communities, results, save_dir="
         Dictionary containing statistical test results
     save_dir : str
         Directory to save plots
+
+    conditions : list[str], optional
+        Condition labels in plot order (``CENTRALITY_CONDITION_TASKS`` values);
+        default ['pref', 'fast', 'slow'].
+    correction_method : str
+        Correction whose results mark significance (first of
+        ``CENTRALITY_CORRECTION_METHODS``).
+    y_limits : tuple(float, float) or None
+        Fixed y-axis range of all subplots (``CENTRALITY_PLOT_YLIM``); None
+        sets one range from the data (with room for the significance marks).
     """
     import matplotlib.pyplot as plt
     import seaborn as sns
@@ -779,28 +789,31 @@ def plot_community_nodal_strength(df, consensus_communities, results, save_dir="
     # Create save directory if it doesn't exist
     os.makedirs(save_dir, exist_ok=True)
     
-    speeds = ['pref', 'fast', 'slow']
-
-    # Derive direction token(s) from the DataFrame columns rather than assuming
-    # AP/ML/V. Columns are '{segment}_{speed}_{direction}'. 'full' for full
-    # kinectomes, AP/ML/V for directional.
+    # Candidate speed tokens, narrowed to those ACTUALLY present in the columns
+    # so the plot works whether 1, 2 or 3 walking speeds were analysed (e.g. a
+    # walkPreferred-only run yields speeds == ['pref']). Columns are
+    # '{segment}_{speed}_{direction}'.
+    _all_speeds = list(conditions) if conditions else ['pref', 'fast', 'slow']
+    _present_speeds = set()
     _present_dirs = set()
     for c in df.columns:
         if c in ('group', 'subject_id'):
             continue
         parts = c.rsplit('_', 2)
-        if len(parts) == 3 and parts[1] in speeds:
+        if len(parts) == 3 and parts[1] in _all_speeds:
+            _present_speeds.add(parts[1])
             _present_dirs.add(parts[2])
+    speeds = [s for s in _all_speeds if s in _present_speeds]
+    if not speeds:
+        speeds = list(_all_speeds)
     directions = [d for d in ['AP', 'ML', 'V', 'full'] if d in _present_dirs]
     if not directions:
         directions = ['AP', 'ML', 'V']
     groups = df['group'].unique()
 
-    consensus_communities = [
-        ['head', 'sternum', 'shoulder_las', 'shoulder_mas', 'asis_las', 'asis_mas', 'psis_las', 'psis_mas'],
-        ['elbow_las', 'wrist_las', 'hand_las', 'thigh_mas', 'shank_mas', 'ankle_mas', 'toe_mas'],
-        ['elbow_mas', 'wrist_mas', 'hand_mas', 'thigh_las', 'shank_las', 'ankle_las', 'toe_las']
-    ] # make the consensus communities into a list so the order for subplots remains as indicated
+    # Communities in the order given (CONSENSUS_COMMUNITIES); the index must
+    # match the community index of ``results``
+    consensus_communities = list(consensus_communities)
 
     def _base_of(seg):
         for ax in ('_AP', '_ML', '_V'):
@@ -808,16 +821,30 @@ def plot_community_nodal_strength(df, consensus_communities, results, save_dir="
                 return seg[:-len(ax)]
         return seg
     
-    # Set up colors - different colors for each speed within each group
-    # PD: red/yellow tones, Controls: blue/green tones
+    # Colours: one tone per condition (in condition order) within each group;
+    # clinical group red/yellow tones, controls blue/green tones
+    _disease_tones = ['#FF6B6B', '#FF8E53', '#FFE66D', '#C0392B', '#F5B041']
+    _control_tones = ['#4ECDC4', '#96CEB4', '#45B7D1', '#1F618D', '#76D7C4']
     speed_colors = {
-        'Parkinson': {'pref': '#FF6B6B', 'slow': '#FFE66D', 'fast': '#FF8E53'},  # red/yellow tones
-        'Control': {'pref': '#4ECDC4', 'slow': '#45B7D1', 'fast': '#96CEB4'}     # blue/green tones
+        group: {cond: (_control_tones if group == 'Control' else _disease_tones)[i % len(_disease_tones)]
+                for i, cond in enumerate(_all_speeds)}
+        for group in df['group'].unique()
     }
     
     # Fixed y-axis limits for all plots
-    fixed_y_min = 0
-    fixed_y_max = 35
+    _cond_cols = [c for c in df.columns
+                  if c not in ('group', 'subject_id') and len(c.rsplit('_', 2)) == 3
+                  and c.rsplit('_', 2)[1] in speeds]
+    _vals = df[_cond_cols].to_numpy(dtype=float) if _cond_cols else np.array([0.0, 1.0])
+    _vmin, _vmax = np.nanmin(_vals), np.nanmax(_vals)
+    if y_limits is None:
+        _span = (_vmax - _vmin) or 1.0
+        y_limits = (_vmin - 0.05 * _span, _vmax + 0.6 * _span)
+    elif _vmin < y_limits[0] or _vmax > y_limits[1]:
+        print(f"  WARNING: CENTRALITY_PLOT_YLIM = {tuple(y_limits)} does not contain the data "
+              f"({_vmin:.1f} to {_vmax:.1f}); boxes outside the range will not be visible. "
+              f"Set CENTRALITY_PLOT_YLIM = None for an automatic range.")
+    fixed_y_min, fixed_y_max = y_limits
     y_range = fixed_y_max - fixed_y_min
     
     for community_idx, community in enumerate(consensus_communities):
@@ -899,6 +926,7 @@ def plot_community_nodal_strength(df, consensus_communities, results, save_dir="
                     # Create positions with spacing between groups
                     pos = 0
                     group_start_positions = {}
+                    group_box_index_map = {g: [] for g in groups}  # actual box indices per group
                     
                     for group in groups:
                         group_start_positions[group] = pos
@@ -909,6 +937,7 @@ def plot_community_nodal_strength(df, consensus_communities, results, save_dir="
                             ]['Value']
                             
                             if len(group_speed_data) > 0:
+                                group_box_index_map[group].append(len(box_positions))
                                 box_data.append(group_speed_data)
                                 box_positions.append(pos)
                                 box_colors.append(speed_colors.get(group, {}).get(speed, 'gray'))
@@ -951,9 +980,9 @@ def plot_community_nodal_strength(df, consensus_communities, results, save_dir="
                             for speed in speeds:
                                 if (speed in segment_results and 
                                     direction in segment_results[speed] and
-                                    segment_results[speed][direction].get('significant_fdr_bh', False)):
+                                    segment_results[speed][direction].get(f'significant_{correction_method}', False)):
                                     
-                                    p_val = segment_results[speed][direction]['p_corrected_fdr_bh']
+                                    p_val = segment_results[speed][direction][f'p_corrected_{correction_method}']
                                     symbol = get_significance_symbol(p_val)
                                     
                                     if symbol:
@@ -990,7 +1019,7 @@ def plot_community_nodal_strength(df, consensus_communities, results, save_dir="
                                     within_result = within_community[group][segment][direction]
                                     
                                     # Check if there's an overall significant effect
-                                    if within_result.get('significant_fdr_bh', False):
+                                    if within_result.get(f'significant_{correction_method}', False):
                                         # Get positions for this group's speeds
                                         group_positions_for_sig = []
                                         speed_to_position = {}
@@ -1046,7 +1075,7 @@ def plot_community_nodal_strength(df, consensus_communities, results, save_dir="
                                         else:
                                             # Fallback: if no pairwise results, draw overall significance line
                                             if len(group_positions_for_sig) >= 2:
-                                                p_val = within_result['p_corrected_fdr_bh']
+                                                p_val = within_result[f'p_corrected_{correction_method}']
                                                 symbol = get_significance_symbol(p_val)
                                                 
                                                 line_start = min(group_positions_for_sig)
@@ -1067,18 +1096,17 @@ def plot_community_nodal_strength(df, consensus_communities, results, save_dir="
                         # Set fixed y-axis limits for all subplots
                         ax.set_ylim(fixed_y_min, fixed_y_max)
                         
-                        # Calculate center position for each group based on actual box positions
-                        group1_positions = [box_positions[i] for i in range(len(speeds))]
-                        group2_positions = [box_positions[i] for i in range(len(speeds), len(speeds)*2)]
-
-                        if group1_positions:
-                            group1_center = np.mean(group1_positions)
-                            ax.text(group1_center, -1.5, 'Parkinson', ha='center', va='top', 
-                                    transform=ax.transData, fontweight='bold', fontsize=12)
-                        if group2_positions:
-                            group2_center = np.mean(group2_positions)
-                            ax.text(group2_center, -1.5, 'Control', ha='center', va='top', 
-                                    transform=ax.transData, fontweight='bold', fontsize=12)
+                        # Center each group's label on the boxes actually drawn for
+                        # that group (robust when some speeds are missing, e.g. a
+                        # walkPreferred-only run). Labels use the real group names.
+                        for gname in list(groups):
+                            g_positions = [box_positions[i]
+                                           for i in group_box_index_map.get(gname, [])]
+                            if g_positions:
+                                # x in data units, y just below the axis (axes fraction)
+                                ax.text(np.mean(g_positions), -0.04, str(gname),
+                                        ha='center', va='top', transform=ax.get_xaxis_transform(),
+                                        fontweight='bold', fontsize=12)
                                        
                 ax.set_title(f'{segment}', fontsize = 15, fontweight='bold')
                 ax.grid(True, alpha=0.2, axis='y')  # Only horizontal grid lines
@@ -1096,7 +1124,7 @@ def plot_community_nodal_strength(df, consensus_communities, results, save_dir="
             filename = f"community_{community_idx + 1}_{direction}_nodal_strength.png"
             filepath = os.path.join(save_dir, filename)
             plt.savefig(filepath, dpi=300, bbox_inches='tight')
-            plt.show()
+            plt.close(fig)
             
             print(f"Saved plot: {filepath}")
 
@@ -1106,95 +1134,45 @@ def plot_permutation_histogram(rhos, true_rho, perm_p, results_path, task, kinem
     ax.axvline(true_rho,  color = 'r', linestyle='--')
     ax.set(title=f"Permuted matrix difference p: {perm_p:.3f}", ylabel="counts", xlabel="rho")
 
-    if matrix_type == 'allegiance' or matrix_type == 'allegiance_std':
+    if matrix_type.startswith('allegiance'):
         save_dir = Path(results_path) / "modularity" / "allegiance_matrices"
     else:
         save_dir = Path(results_path) / "kinectome_characteristics"
     save_dir.mkdir(parents=True, exist_ok=True)
     plt.savefig(save_dir / f'permutation_{task}_{kinematic}_{direction}_{matrix_type}_{correlation_method}.png', dpi=600)
 
-def create_bootstrap_plots(bootstrap_results, observed_rhos, task_names, kinematics_list, matrix_type, result_base_path="results"):
-    """Create one figure per task showing bootstrap distributions for avg and std kinectomes.
-
-    Each figure has 2 rows (avg, std) × N columns, where N is the number of
-    directions in the data: 3 (AP, ML, V) for directional kinectomes or 1
-    (full) for full kinectomes.
-    """
-    output_dir = Path(result_base_path) / "kinectome_characteristics" / "bootstrapping"
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    matrix_types = ['avg', 'std']
-    row_labels = {'avg': 'Average kinectome', 'std': 'Std kinectome'}
-    row_colors = {'avg': 'skyblue', 'std': 'lightgreen'}
-
-    def _infer_directions(bt_root):
-        """Find the direction keys present under [matrix_type?][task][kinematic]."""
-        for mt in matrix_types:
-            bt = bt_root.get(mt, bt_root)
-            for task in task_names:
-                if task in bt:
-                    for kinematic in kinematics_list:
-                        if kinematic in bt[task] and bt[task][kinematic]:
-                            return list(bt[task][kinematic].keys())
-        return ['AP', 'ML', 'V']
-
-    directions = _infer_directions(bootstrap_results)
-    n_cols = len(directions)
-
-    for kinematic in kinematics_list:
-        for task in task_names:
-            fig, axes = plt.subplots(2, n_cols, figsize=(5 * n_cols, 8), squeeze=False)
-            task_label = task.replace('walk', '')
-            fig.suptitle(f'Bootstrap Distributions — {task_label} ({kinematic})', fontsize=14)
-
-            for row, mt in enumerate(matrix_types):
-                # bootstrap_results is keyed by matrix_type at top level
-                bt = bootstrap_results.get(mt, bootstrap_results)  # handle both structures
-                obs = observed_rhos.get(mt, observed_rhos)
-
-                for col, direction in enumerate(directions):
-                    ax = axes[row, col]
-
-                    try:
-                        bootstrap_rhos = bt[task][kinematic][direction]
-                        observed_rho   = obs[task][kinematic][direction]
-                    except (KeyError, TypeError):
-                        bootstrap_rhos = []
-                        observed_rho   = None
-
-                    if bootstrap_rhos and observed_rho is not None:
-                        ax.hist(bootstrap_rhos, bins=30, alpha=0.7,
-                                color=row_colors[mt], edgecolor='black')
-                        ax.axvline(observed_rho, color='red', linestyle='--',
-                                   linewidth=2, label=f'Observed ρ = {observed_rho:.3f}')
-                        bootstrap_mean = np.mean(bootstrap_rhos)
-                        ax.axvline(bootstrap_mean, color='orange', linestyle=':',
-                                   linewidth=2, label=f'Bootstrap μ = {bootstrap_mean:.3f}')
-                        ax.legend(fontsize=8)
-                    else:
-                        ax.text(0.5, 0.5, 'No data', ha='center', va='center',
-                                transform=ax.transAxes, fontsize=10, color='grey')
-
-                    ax.set_title(f'{row_labels[mt]} — {direction}', fontsize=10)
-                    ax.set_xlabel('Correlation (ρ)', fontsize=9)
-                    ax.set_ylabel('Frequency', fontsize=9)
-                    ax.grid(True, alpha=0.3)
-
-            plt.tight_layout()
-            filename = f'bootstrap_{task}_{kinematic}.png'
-            plt.savefig(output_dir / filename, dpi=300, bbox_inches='tight')
-            plt.close()
-            print(f"  Saved: {output_dir / filename}")
-
 def create_sample_size_plots(sample_size_results, observed_rhos, task_names, kinematics_list,
-                           matrix_type, subset_fractions, group1, group2,
-                           result_base_path="results"):
+                             matrix_type, subset_fractions, group1, group2,
+                             result_base_path="results"):
+    """Plot how the group-kinectome correlation behaves across sample sizes.
+
+    Saves three figures per kinematic signal to
+    ``result_base_path/kinectome_characteristics/sample_size_analysis/``:
+
+    1. mean ± SD of the subsample rhos vs. sample size, with the full-sample rho;
+    2. coefficient of variation of the subsample rhos vs. sample size;
+    3. distributions of the subsample rhos at 10%, 50% and 90%.
+
+    Parameters
+    ----------
+    sample_size_results, observed_rhos : dict
+        Output of ``kinectome_characteristics.sample_size_adequacy_analysis``.
+    task_names : list[str]
+        Tasks (one row of subplots each).
+    kinematics_list : list[str]
+        Kinematic signals (one set of figures each).
+    matrix_type : str
+        ``'avg'`` or ``'std'``.
+    subset_fractions : list[float]
+        Subset fractions analysed.
+    group1, group2 : str
+        Group names.
+    result_base_path : str or Path
+        Results folder.
     """
-    Create comprehensive plots showing how correlation stability changes with sample size.
-    """
-    output_dir = Path(result_base_path) / "kinectome_characteristics" / "bootstrapping" / "sample_size_analysis"
+    output_dir = Path(result_base_path) / "kinectome_characteristics" / "sample_size_analysis"
     output_dir.mkdir(parents=True, exist_ok=True)
-    
+
     # Derive directions from the data: 'full' for full kinectomes, AP/ML/V otherwise.
     directions = None
     for _task in task_names:
@@ -1208,47 +1186,46 @@ def create_sample_size_plots(sample_size_results, observed_rhos, task_names, kin
     if not directions:
         directions = ['AP', 'ML', 'V']
     n_dir = len(directions)
-    
+
     for kinematic in kinematics_list:
         # Plot 1: Mean and variability vs sample size (n_task x n_dir subplots)
         fig1, axes1 = plt.subplots(len(task_names), n_dir,
                                    figsize=(6 * n_dir, 4 * len(task_names)), squeeze=False)
         fig1.suptitle(f'Correlation Stability vs Sample Size - {kinematic} ({matrix_type})', fontsize=16)
-        
+
         for i, task in enumerate(task_names):
             for j, direction in enumerate(directions):
                 ax = axes1[i, j]
-                
+
                 means = []
                 stds = []
                 sample_percentages = [int(f * 100) for f in subset_fractions]
                 observed_rho = observed_rhos[task][kinematic][direction]
-                
+
                 for frac in subset_fractions:
-                    bootstrap_rhos = sample_size_results[frac][task][kinematic][direction]
-                    if len(bootstrap_rhos) > 0:
-                        means.append(np.mean(bootstrap_rhos))
-                        stds.append(np.std(bootstrap_rhos))
+                    subsample_rhos = sample_size_results[frac][task][kinematic][direction]
+                    if len(subsample_rhos) > 0:
+                        means.append(np.mean(subsample_rhos))
+                        stds.append(np.std(subsample_rhos))
                     else:
                         means.append(np.nan)
                         stds.append(np.nan)
-                
-                # Plot mean with error bars
+
                 means = np.array(means)
                 stds = np.array(stds)
-                
+
                 # Remove NaN values for plotting
                 valid_idx = ~np.isnan(means)
                 if np.any(valid_idx):
-                    ax.errorbar(np.array(sample_percentages)[valid_idx], means[valid_idx], 
-                              yerr=stds[valid_idx], marker='o', linestyle='-', linewidth=2, 
-                              markersize=6, capsize=5, label='Bootstrap Mean ± SD')
-                    
-                    # Add observed value as horizontal line
+                    ax.errorbar(np.array(sample_percentages)[valid_idx], means[valid_idx],
+                                yerr=stds[valid_idx], marker='o', linestyle='-', linewidth=2,
+                                markersize=6, capsize=5, label='Subsample mean ± SD')
+
+                    # Full-sample value as horizontal line
                     if observed_rho is not None:
-                        ax.axhline(observed_rho, color='red', linestyle='--', linewidth=2, 
-                                  label=f'Observed ρ = {observed_rho:.3f}')
-                    
+                        ax.axhline(observed_rho, color='red', linestyle='--', linewidth=2,
+                                   label=f'Observed ρ = {observed_rho:.3f}')
+
                     ax.legend(fontsize=9)
                     ax.set_xlabel('Sample Size (%)', fontsize=10)
                     ax.set_ylabel('Correlation (ρ)', fontsize=10)
@@ -1256,124 +1233,114 @@ def create_sample_size_plots(sample_size_results, observed_rhos, task_names, kin
                     ax.set_ylim(0, 1.0)
                 else:
                     ax.text(0.5, 0.5, 'No data', ha='center', va='center', transform=ax.transAxes)
-                
-                # Set title
-                task_label = task.replace('walk', '').replace('Preferred', 'Preferred').replace('Fast', 'Fast').replace('Slow', 'Slow')
-                ax.set_title(f'{task_label} - {direction}', fontsize=12)
-        
+
+                ax.set_title(f"{task.replace('walk', '')} - {direction}", fontsize=12)
+
         plt.tight_layout()
-        filename1 = f'sample_size_stability_{kinematic}_{matrix_type}.png'
-        filepath1 = os.path.join(output_dir, filename1)
+        filepath1 = output_dir / f'sample_size_stability_{kinematic}_{matrix_type}.png'
         plt.savefig(filepath1, dpi=600, bbox_inches='tight')
-        plt.show()
-        
+        plt.close(fig1)
+
         # Plot 2: Coefficient of variation (CV) vs sample size
         fig2, axes2 = plt.subplots(len(task_names), n_dir, figsize=(6 * n_dir, 4 * len(task_names)), squeeze=False)
         fig2.suptitle(f'Coefficient of Variation vs Sample Size - {kinematic} ({matrix_type})', fontsize=16)
-        
+
         for i, task in enumerate(task_names):
             for j, direction in enumerate(directions):
                 ax = axes2[i, j]
-                
+
                 cvs = []
                 sample_percentages = [int(f * 100) for f in subset_fractions]
-                
+
                 for frac in subset_fractions:
-                    bootstrap_rhos = sample_size_results[frac][task][kinematic][direction]
-                    if len(bootstrap_rhos) > 0:
-                        mean_rho = np.mean(bootstrap_rhos)
-                        std_rho = np.std(bootstrap_rhos)
+                    subsample_rhos = sample_size_results[frac][task][kinematic][direction]
+                    if len(subsample_rhos) > 0:
+                        mean_rho = np.mean(subsample_rhos)
+                        std_rho = np.std(subsample_rhos)
                         cv = (std_rho / mean_rho) * 100 if mean_rho != 0 else np.nan
                         cvs.append(cv)
                     else:
                         cvs.append(np.nan)
-                
+
                 cvs = np.array(cvs)
                 valid_idx = ~np.isnan(cvs)
-                
+
                 if np.any(valid_idx):
-                    ax.plot(np.array(sample_percentages)[valid_idx], cvs[valid_idx], 
-                           marker='o', linestyle='-', linewidth=2, markersize=6, color='purple')
+                    ax.plot(np.array(sample_percentages)[valid_idx], cvs[valid_idx],
+                            marker='o', linestyle='-', linewidth=2, markersize=6, color='purple')
                     ax.set_xlabel('Sample Size (%)', fontsize=10)
                     ax.set_ylabel('Coefficient of Variation (%)', fontsize=10)
                     ax.grid(True, alpha=0.3)
-                    
-                    # Add horizontal line at 5% CV (commonly used threshold for good stability)
-                    ax.axhline(5, color='green', linestyle=':', linewidth=2, alpha=0.7, 
-                              label='5% CV threshold')
+
+                    # Reference line at 5% CV
+                    ax.axhline(5, color='green', linestyle=':', linewidth=2, alpha=0.7,
+                               label='5% CV threshold')
                     ax.legend(fontsize=9)
                 else:
                     ax.text(0.5, 0.5, 'No data', ha='center', va='center', transform=ax.transAxes)
-                
-                # Set title
-                task_label = task.replace('walk', '').replace('Preferred', 'Preferred').replace('Fast', 'Fast').replace('Slow', 'Slow')
-                ax.set_title(f'{task_label} - {direction}', fontsize=12)
-        
+
+                ax.set_title(f"{task.replace('walk', '')} - {direction}", fontsize=12)
+
         plt.tight_layout()
-        filename2 = f'coefficient_variation_{kinematic}_{matrix_type}.png'
-        filepath2 = os.path.join(output_dir, filename2)
+        filepath2 = output_dir / f'coefficient_variation_{kinematic}_{matrix_type}.png'
         plt.savefig(filepath2, dpi=600, bbox_inches='tight')
-        plt.show()
-        
-        # Plot 3: Distribution comparison at key sample sizes (10%, 50%, 90%)
+        plt.close(fig2)
+
+        # Plot 3: Distributions at key sample sizes (10%, 50%, 90%)
         key_fractions = [0.1, 0.5, 0.9]
         fig3, axes3 = plt.subplots(len(task_names), n_dir, figsize=(6 * n_dir, 4 * len(task_names)), squeeze=False)
-        fig3.suptitle(f'Bootstrap Distributions at Key Sample Sizes - {kinematic} ({matrix_type})', fontsize=16)
-        
+        fig3.suptitle(f'Subsample Distributions at Key Sample Sizes - {kinematic} ({matrix_type})', fontsize=16)
+
         colors = ['lightcoral', 'skyblue', 'lightgreen']
         alphas = [0.6, 0.7, 0.8]
-        
+
         for i, task in enumerate(task_names):
             for j, direction in enumerate(directions):
                 ax = axes3[i, j]
-                
+
                 observed_rho = observed_rhos[task][kinematic][direction]
-                
+
                 for k, frac in enumerate(key_fractions):
-                    bootstrap_rhos = sample_size_results[frac][task][kinematic][direction]
-                    if len(bootstrap_rhos) > 0:
-                        ax.hist(bootstrap_rhos, bins=20, alpha=alphas[k], color=colors[k], 
-                               edgecolor='black', linewidth=0.5, 
-                               label=f'{int(frac*100)}% sample (μ={np.mean(bootstrap_rhos):.3f})')
-                
-                # Add observed value
+                    subsample_rhos = sample_size_results.get(frac, {}).get(task, {}).get(kinematic, {}).get(direction, [])
+                    if len(subsample_rhos) > 0:
+                        ax.hist(subsample_rhos, bins=20, alpha=alphas[k], color=colors[k],
+                                edgecolor='black', linewidth=0.5,
+                                label=f'{int(frac*100)}% sample (μ={np.mean(subsample_rhos):.3f})')
+
                 if observed_rho is not None:
-                    ax.axvline(observed_rho, color='red', linestyle='--', linewidth=2, 
-                              label=f'Observed ρ = {observed_rho:.3f}')
-                
+                    ax.axvline(observed_rho, color='red', linestyle='--', linewidth=2,
+                               label=f'Observed ρ = {observed_rho:.3f}')
+
                 ax.legend(fontsize=8)
                 ax.set_xlabel('Correlation (ρ)', fontsize=10)
                 ax.set_ylabel('Frequency', fontsize=10)
                 ax.grid(True, alpha=0.3)
-                
-                # Set title
-                task_label = task.replace('walk', '').replace('Preferred', 'Preferred').replace('Fast', 'Fast').replace('Slow', 'Slow')
-                ax.set_title(f'{task_label} - {direction}', fontsize=12)
-        
+
+                ax.set_title(f"{task.replace('walk', '')} - {direction}", fontsize=12)
+
         plt.tight_layout()
-        filename3 = f'distribution_comparison_{kinematic}_{matrix_type}.png'
-        filepath3 = os.path.join(output_dir, filename3)
+        filepath3 = output_dir / f'distribution_comparison_{kinematic}_{matrix_type}.png'
         plt.savefig(filepath3, dpi=600, bbox_inches='tight')
-        plt.show()
-        
+        plt.close(fig3)
+
         print(f"Saved sample size analysis plots for {kinematic}:")
         print(f"  - Stability plot: {filepath1}")
         print(f"  - CV plot: {filepath2}")
         print(f"  - Distribution comparison: {filepath3}")
-        
-        # Create summary statistics table
-        kinectome_characteristics.create_summary_table(sample_size_results, observed_rhos, task_names, directions, 
-                           kinematic, matrix_type, subset_fractions, output_dir)
+
 
 def plot_community_nodal_strength_single_task(df, consensus_communities, task_prefix,
-                                              save_dir="./plots", group_order=None):
+                                              save_dir="./plots", group_order=None,
+                                              correction_method="fdr_bh", remove_outliers=True,
+                                              outlier_k=1.5):
     """
     Nodal-strength plots for a task WITHOUT speed conditions (e.g. walkStroop).
 
     Unlike plot_community_nodal_strength (which draws one box per speed and
     tests within-group across speeds), this draws a single box per group for
     each segment and tests only the between-group difference (Mann-Whitney U,
-    FDR-corrected across segments within each community x direction).
+    corrected with ``correction_method`` across segments within each
+    community x direction).
 
     Parameters
     ----------
@@ -1387,6 +1354,17 @@ def plot_community_nodal_strength_single_task(df, consensus_communities, task_pr
         Output directory.
     group_order : list or None
         Explicit group order; defaults to the order found in df['group'].
+    correction_method : str
+        ``statsmodels`` ``multipletests`` method (first of
+        ``CENTRALITY_CORRECTION_METHODS``).
+    remove_outliers : bool
+        Remove outliers within each group before the test (``REMOVE_OUTLIERS``);
+        the boxes show all values.
+    outlier_k : float
+        IQR multiplier (``OUTLIER_IQR_K``).
+
+    The test results are also saved as ``centrality_statistics_<task_prefix>.csv``
+    in ``save_dir``.
     """
     import os
     import numpy as np
@@ -1394,6 +1372,9 @@ def plot_community_nodal_strength_single_task(df, consensus_communities, task_pr
     import matplotlib.pyplot as plt
     from scipy import stats
     from statsmodels.stats.multitest import multipletests
+    from src.data_utils.statistics import remove_outliers_within_groups
+
+    stats_rows = []
 
     os.makedirs(save_dir, exist_ok=True)
 
@@ -1472,13 +1453,26 @@ def plot_community_nodal_strength_single_task(df, consensus_communities, task_pr
 
                 if len(groups) == 2:
                     g1, g2 = groups
-                    if len(vals_by_group[g1]) >= 2 and len(vals_by_group[g2]) >= 2:
+                    # Test on the values without outliers (within each group)
+                    if remove_outliers:
+                        test_vals, n_out = remove_outliers_within_groups(vals_by_group, outlier_k)
+                    else:
+                        test_vals, n_out = vals_by_group, {g: 0 for g in groups}
+                    if len(test_vals[g1]) >= 2 and len(test_vals[g2]) >= 2:
                         try:
-                            _, p = stats.mannwhitneyu(vals_by_group[g1], vals_by_group[g2],
+                            u, p = stats.mannwhitneyu(test_vals[g1], test_vals[g2],
                                                       alternative='two-sided')
                         except ValueError:
-                            p = np.nan
+                            u, p = np.nan, np.nan
                         seg_pvals[segment] = p
+                        stats_rows.append({
+                            'community': community_idx + 1, 'segment': segment,
+                            'task': task_prefix, 'direction': direction,
+                            'test': 'Mann-Whitney U', 'statistic': u, 'p_value': p,
+                            **{f'{g}_n': len(test_vals[g]) for g in groups},
+                            **{f'{g}_n_outliers': n_out[g] for g in groups},
+                            **{f'{g}_mean': float(np.mean(test_vals[g])) for g in groups},
+                        })
 
             # FDR correction across segments that yielded a p-value
             corrected = {}
@@ -1488,12 +1482,15 @@ def plot_community_nodal_strength_single_task(df, consensus_communities, task_pr
                 mask = [not (r is None or np.isnan(r)) for r in raw]
                 if any(mask):
                     raw_valid = [raw[i] for i in range(len(raw)) if mask[i]]
-                    _, p_corr, _, _ = multipletests(raw_valid, alpha=0.05, method='fdr_bh')
+                    _, p_corr, _, _ = multipletests(raw_valid, alpha=0.05, method=correction_method)
                     j = 0
                     for i, k in enumerate(seg_keys):
                         if mask[i]:
                             corrected[k] = p_corr[j]
                             j += 1
+            for row in stats_rows:
+                if row['community'] == community_idx + 1 and row['direction'] == direction:
+                    row[f'p_corrected_{correction_method}'] = corrected.get(row['segment'], np.nan)
 
             # --- Figure ---
             n_segments = len(community_segments)
@@ -1571,6 +1568,10 @@ def plot_community_nodal_strength_single_task(df, consensus_communities, task_pr
 # Valid ONLY for full kinectomes (full=True): a square matrix whose axes are
 # the markers expanded across AP/ML/V via expand_marker_list.
 # ===========================================================================
+
+    if stats_rows:
+        pd.DataFrame(stats_rows).to_csv(os.path.join(save_dir, f"centrality_statistics_{task_prefix}.csv"), index=False)
+
 
 def _full_labels_and_bases(marker_list, n_nodes, exclude_markers=None):
     """Return (labels, bases, keep_idx) for a full kinectome.
@@ -1798,3 +1799,83 @@ def visualise_full_kinectome_matrix(kinectome, marker_list, sub_id, task_name,
     plt.savefig(result_folder / figname, dpi=400, bbox_inches="tight")
     plt.close(fig)
     print(f"Saved full kinectome heatmap: {result_folder / figname}")
+
+
+def plot_example_kinectome(sub_id, task_name, cycle, kinectome_path, tracksys, runs, pd_on,
+                           kinematics, marker_list, full, correlation_method, result_base_path,
+                           exclude_markers=None, edge_threshold=0.3):
+    """Plot one participant's single-gait-cycle kinectome as a graph and a heatmap.
+
+    Shows what a kinectome looks like: one saved kinectome (no averaging) is
+    drawn as a complete graph (:func:`visualise_full_kinectome_graph`) and as a
+    heatmap with grouped marker labels (:func:`visualise_full_kinectome_matrix`).
+    Full kinectomes only.
+
+    Parameters
+    ----------
+    sub_id : str
+        Participant ID (e.g. ``'pp110'``).
+    task_name : str
+        Task (one of ``TASK_NAMES``).
+    cycle : int or None
+        Gait-cycle index (0 = first cycle); ``None`` plots every cycle.
+    kinectome_path : str or Path
+        Kinectome folder (``KINECTOME_SAVE_PATH``).
+    tracksys : str
+        Tracking system (e.g. ``'omc'``).
+    runs : list[str]
+        Medication conditions (``RUN``); the first is used unless the
+        participant is in ``pd_on``. Controls are found without a run token.
+    pd_on : list[str]
+        Participants measured in the medication-ON condition.
+    kinematics : str
+        Kinematic signal (e.g. ``'acc'``).
+    marker_list : list[str]
+        Marker names in the saved kinectome order (``MARKER_LIST_AFFECT``).
+    full : bool
+        Must be True (full kinectomes).
+    correlation_method : str
+        Correlation method of the kinectomes (e.g. ``'pears'``).
+    result_base_path : str or Path
+        Results folder. The graph goes to ``kinectome_graphs/``, the heatmap
+        to ``kinectomes/``.
+    exclude_markers : list[str], optional
+        Markers to leave out (e.g. ``EXCLUDE_MARKERS_BY_TASK[task_name]``).
+    edge_threshold : float, optional
+        Graph only: edges with |r| below this are hidden (0 shows all).
+    """
+    if not full:
+        print("Example kinectome plot: requires full kinectomes (FULL = True). Skipped.")
+        return
+
+    run = 'on' if sub_id in pd_on else (runs[0] if isinstance(runs, (list, tuple)) else runs)
+    kinectomes = load_kinectomes(kinectome_path, sub_id, task_name, tracksys, run,
+                                 kinematics, full, correlation_method)
+    if not kinectomes:
+        print(f"Example kinectome plot: no kinectome found for {sub_id}, {task_name} "
+              f"({tracksys}, {kinematics}, {correlation_method}) in {kinectome_path}. Skipped.")
+        return
+
+    if cycle is None:
+        cycle_indices = range(len(kinectomes))
+    elif 0 <= cycle < len(kinectomes):
+        cycle_indices = [cycle]
+    else:
+        print(f"Example kinectome plot: cycle {cycle} is out of range — {sub_id} has "
+              f"{len(kinectomes)} cycles in {task_name} (0..{len(kinectomes) - 1}). Skipped.")
+        return
+
+    if exclude_markers:
+        print(f"Example kinectome plot: leaving out {len(exclude_markers)} marker(s) "
+              f"for {task_name}: {exclude_markers}")
+
+    for ci in cycle_indices:
+        visualise_full_kinectome_graph(
+            kinectomes[ci], marker_list, sub_id, task_name, kinematics, ci, result_base_path,
+            correlation_method=correlation_method, edge_threshold=edge_threshold,
+            exclude_markers=exclude_markers,
+        )
+        visualise_full_kinectome_matrix(
+            kinectomes[ci], marker_list, sub_id, task_name, kinematics, ci, result_base_path,
+            correlation_method=correlation_method, exclude_markers=exclude_markers,
+        )

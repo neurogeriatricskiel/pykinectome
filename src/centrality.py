@@ -1,12 +1,51 @@
-import numpy as np
-import pandas as pd
-from src.data_utils.data_loader import load_kinectomes
-from src.data_utils import groups
+"""
+centrality.py — Weighted degree centrality of body segments.
+=============================================================
+
+Pipeline Step 5. Every gait-cycle kinectome is represented as a complete
+weighted graph (body segments = nodes, edge weight = correlation +
+``GRAPH_WEIGHT_OFFSET``, see ``graphs.build_graph``). For each segment, the
+weighted degree centrality (sum of its edge weights) is computed per gait
+cycle and averaged across the participant's gait cycles.
+
+With ``CENTRALITY_WITHIN_COMMUNITY = True`` only edges to segments of the same
+literature community (``CONSENSUS_COMMUNITIES``) are counted.
+
+Statistics, separately within each community (outliers removed within each
+group, ``REMOVE_OUTLIERS``):
+
+- tasks in ``CENTRALITY_CONDITION_TASKS`` (e.g. walking speeds) form a
+  repeated-measures factor: between-group tests per condition, and
+  within-group tests across conditions (repeated-measures ANOVA or Friedman,
+  Wilcoxon post-hoc tests); see
+  ``statistics.analyze_centrality_statistics_by_community``;
+- every other task is compared between groups only (Mann-Whitney U), see
+  ``plotting.plot_community_nodal_strength_single_task``.
+
+Outputs (``RESULT_BASE_PATH/``): ``centrality/`` (saved centrality values,
+``csv/all_segments_centrality.csv``, ``csv/centrality_statistics.csv``) and
+``community_plots/``.
+"""
+
 import pickle
 from pathlib import Path
-from src.data_utils.plotting import plot_community_nodal_strength, plot_community_nodal_strength_single_task
+
+import numpy as np
+import pandas as pd
+
+from src.data_utils.data_loader import exclude_markers_from_kinectome, load_kinectomes
+from src.data_utils.groups import get_matched_groups_for_task
+from src.data_utils.plotting import (plot_community_nodal_strength,
+                                     plot_community_nodal_strength_single_task)
 from src.data_utils.statistics import analyze_centrality_statistics_by_community
 from src.graph_utils.graphs import all_graphs_for_subject
+
+def _base_of(node):
+    """Base marker name of a graph node ('head_AP' -> 'head'; 'head' -> 'head')."""
+    for ax in ('_AP', '_ML', '_V'):
+        if node.endswith(ax):
+            return node[:-len(ax)]
+    return node
 
 
 def _infer_directions_from_centrality(group_centrality_data):
@@ -21,33 +60,93 @@ def _infer_directions_from_centrality(group_centrality_data):
 
 
 def weighted_degree_centrality(G):
-    """Calculates weighted degree centrality for each node in the graph."""
-    ## TODO: note that this may not be the best parameter. as weight can be negative and even it out. 
-    ## TODO: THis is just as in the paper defined. We could think of different meaniful parameters. 
-    
+    """Weighted degree centrality (node strength): sum of the weights of all edges of each node.
+
+    Parameters
+    ----------
+    G : nx.Graph
+        Weighted graph (from ``graphs.build_graph``).
+
+    Returns
+    -------
+    dict
+        ``{node: centrality}``.
+    """
     return {node: sum(weight for _, _, weight in G.edges(node, data='weight')) for node in G.nodes()}
 
-def export_centrality_to_csv(group_centrality_data, save_path=None, matrix_mode='avg'):
-    """
-    Export centrality data to a single CSV file with all body segments.
-    Each column is named as: {segment}_{task}_{direction}
 
-    Walking-speed tasks are given short aliases (walkPreferred->pref,
-    walkSlow->slow, walkFast->fast) to preserve the existing speed-based
-    analysis. Any other task (e.g. walkStroop) is passed through using the
-    task name itself with the leading 'walk' stripped, so its data is not
-    silently dropped.
+def community_weighted_degree_centrality(G, consensus_communities):
+    """Weighted degree centrality counting only edges within the node's community.
 
-    ``matrix_mode`` is appended to the filename so the three centrality modes
-    ('avg', 'std_of_centrality', 'centrality_of_std') write to separate files.
+    Community membership is decided by the base marker name, so for full
+    kinectomes (nodes 'head_AP', 'head_ML', ...) every direction of a segment
+    belongs to that segment's community.
+
+    Parameters
+    ----------
+    G : nx.Graph
+        Weighted graph.
+    consensus_communities : list[set[str]]
+        Communities of base marker names (``CONSENSUS_COMMUNITIES``).
+
+    Returns
+    -------
+    dict
+        ``{node: centrality}``; 0 for nodes outside every community.
     """
-    if save_path is None:
-        save_path = Path("results") / "centrality" / "csv"
-   
-    # Create directory if it doesn't exist
+    # Base marker name -> community index
+    base_to_community = {}
+    for i, community in enumerate(consensus_communities):
+        for marker in community:
+            base_to_community[marker] = i
+
+    centrality = {}
+
+    for node in G.nodes():
+        node_community = base_to_community.get(_base_of(node))
+        if node_community is None:
+            # Node outside every community
+            centrality[node] = 0
+            continue
+
+        community_weight_sum = 0
+
+        # Sum weights only for edges to nodes in the same community
+        for _, neighbor, weight in G.edges(node, data='weight'):
+            if base_to_community.get(_base_of(neighbor)) == node_community:
+                community_weight_sum += weight
+
+        centrality[node] = community_weight_sum
+
+    return centrality
+
+
+def export_centrality_to_csv(group_centrality_data, condition_tasks, save_path):
+    """Save the centrality of every participant as one wide CSV.
+
+    One row per participant; one column per segment, task and direction,
+    named ``{segment}_{task label}_{direction}``. Tasks in ``condition_tasks``
+    use their configured label (e.g. 'walkPreferred' -> 'pref'); every other
+    task uses its name without a leading 'walk' (e.g. 'walkStroop' ->
+    'Stroop').
+
+    Parameters
+    ----------
+    group_centrality_data : dict
+        ``{group: {sub_id: {task: {direction: {segment: value}}}}}``.
+    condition_tasks : dict[str, str]
+        ``CENTRALITY_CONDITION_TASKS``.
+    save_path : Path
+        Output folder.
+
+    Returns
+    -------
+    save_path : Path
+    df : pd.DataFrame
+    """
     save_path.mkdir(parents=True, exist_ok=True)
-   
-    # Get all unique body segments (markers/nodes) across all groups, subjects, tasks, and directions
+
+    # All body segments and tasks present
     all_segments = set()
     all_tasks = set()
     for group in group_centrality_data:
@@ -56,183 +155,200 @@ def export_centrality_to_csv(group_centrality_data, save_path=None, matrix_mode=
                 all_tasks.add(task_name)
                 for direction in group_centrality_data[group][sub_id][task_name]:
                     all_segments.update(group_centrality_data[group][sub_id][task_name][direction].keys())
-   
-    # Walking-speed aliases (preserve existing speed-based analysis)
-    speed_aliases = {
-        'walkPreferred': 'pref',
-        'walkSlow': 'slow',
-        'walkFast': 'fast'
-    }
-    # Build a mapping for every task actually present: known speeds get their
-    # alias, everything else keeps its own name (minus a leading 'walk').
+
+    # Task -> column label
     task_mapping = {}
     for task_name in sorted(all_tasks):
-        if task_name in speed_aliases:
-            task_mapping[task_name] = speed_aliases[task_name]
+        if task_name in condition_tasks:
+            task_mapping[task_name] = condition_tasks[task_name]
         else:
             task_mapping[task_name] = task_name.replace('walk', '', 1) if task_name.startswith('walk') else task_name
 
-    # Column-order task prefixes, in a stable order (speeds first, then others)
-    ordered_prefixes = [speed_aliases[t] for t in ['walkPreferred', 'walkSlow', 'walkFast'] if t in task_mapping]
+    # Column order: condition tasks in config order, then the others
+    ordered_prefixes = [condition_tasks[t] for t in condition_tasks if t in task_mapping]
     ordered_prefixes += [p for t, p in sorted(task_mapping.items()) if p not in ordered_prefixes]
 
-    # Sort segments for consistent ordering
     all_segments = sorted(all_segments)
 
     # Direction keys from the data: ['full'] or ['AP','ML','V'].
     directions = _infer_directions_from_centrality(group_centrality_data)
 
     rows = []
-    
-    # Iterate through each group and subject
     for group in group_centrality_data:
         for sub_id in group_centrality_data[group]:
             row = {'group': group, 'subject_id': sub_id}
-           
-            # For each segment, task, and direction combination
+
             for segment in all_segments:
                 for task_name, task_prefix in task_mapping.items():
                     for direction in directions:
                         col_name = f"{segment}_{task_prefix}_{direction}"
-                       
-                        # Get the value if it exists, otherwise NaN
+
                         if (task_name in group_centrality_data[group][sub_id] and
                             direction in group_centrality_data[group][sub_id][task_name] and
                             segment in group_centrality_data[group][sub_id][task_name][direction]):
-                           
-                            value = group_centrality_data[group][sub_id][task_name][direction][segment]
-                            row[col_name] = value
+                            row[col_name] = group_centrality_data[group][sub_id][task_name][direction][segment]
                         else:
                             row[col_name] = np.nan
-           
+
             rows.append(row)
-   
-    # Create DataFrame
+
     df = pd.DataFrame(rows)
-   
-    # Order columns: group, subject_id, then all segment_task_direction combinations
+
     column_order = ['group', 'subject_id']
     for segment in all_segments:
         for task_prefix in ordered_prefixes:
             for direction in directions:
                 column_order.append(f"{segment}_{task_prefix}_{direction}")
-   
+
     df = df[column_order]
-   
-    # Save to CSV
-    csv_filename = f"all_segments_centrality_{matrix_mode}.csv"
+
+    csv_filename = "all_segments_centrality.csv"
     df.to_csv(save_path / csv_filename, index=False)
     print(f"Saved {csv_filename}")
-   
     print(f"CSV file saved to: {save_path}")
     return save_path, df
 
-def community_weighted_degree_centrality(G, consensus_communities):
-    """
-    Calculates weighted degree centrality for each node considering only edges within their community.
-    
-    Parameters:
-    G: NetworkX graph
-    consensus_communities: List of sets, where each set contains nodes belonging to the same community
-    
-    Returns:
-    Dictionary with node centrality values based on intra-community connections only
-    """
-    # Create a mapping from node to its community
-    node_to_community = {}
-    for i, community in enumerate(consensus_communities):
-        for node in community:
-            node_to_community[node] = i
-    
-    centrality = {}
-    
-    for node in G.nodes():
-        if node not in node_to_community:
-            # If node is not in any community, its centrality is 0
-            centrality[node] = 0
-            continue
-            
-        node_community = node_to_community[node]
-        community_weight_sum = 0
-        
-        # Sum weights only for edges to nodes in the same community
-        for _, neighbor, weight in G.edges(node, data='weight'):
-            if neighbor in node_to_community and node_to_community[neighbor] == node_community:
-                community_weight_sum += weight
-                
-        centrality[node] = community_weight_sum
-    
-    return centrality
 
-def centrality_main(diagnosis, kinematics_list, task_names, tracking_systems, runs, pd_on, base_path, marker_list, result_base_path, full, 
-                    correlation_method, consensus_communities, community_centrality = False,
-                    matrix_mode = 'avg'):
+def statistics_to_csv(results, correction_methods, save_file):
+    """Save the results of ``analyze_centrality_statistics_by_community`` as a long CSV.
+
+    One row per test: between-group tests (per community, segment, condition
+    and direction) and within-group tests across conditions.
     """
-    matrix_mode : str
-        Which centrality quantity to compute and store.
-          'avg'                → mean weighted-degree centrality across gait
-                                  cycles (original behaviour).
-          'std_of_centrality'  → Option A: stride-to-stride variability (std)
-                                  of per-cycle centrality. Measures how much a
-                                  segment's coordination centrality fluctuates
-                                  across cycles. Requires ≥2 cycles.
-          'centrality_of_std'  → Option B: centrality computed once on the
-                                  std-across-cycles kinectome graph. Measures
-                                  how central a segment is in the *variability*
-                                  network. Requires ≥2 cycles.
-        Each mode writes to its own pickle and CSV (mode is in the filename),
-        so the three sets of results never overwrite one another.
+    rows = []
+    for community_idx, segments in results.get('between_groups_by_community', {}).items():
+        for segment, conditions in segments.items():
+            for condition, dirs in conditions.items():
+                for direction, test in dirs.items():
+                    row = {'comparison': 'between groups', 'community': community_idx + 1,
+                           'segment': segment, 'condition': condition, 'direction': direction,
+                           'group': ' vs '.join(map(str, test['groups'])),
+                           'test': test['test_name'], 'statistic': test['test_statistic'],
+                           'p_value': test['p_value']}
+                    for g, n, m, sd in zip(test['groups'], test['n_per_group'], test['means'], test['stds']):
+                        row[f'{g}_n'], row[f'{g}_mean'], row[f'{g}_std'] = n, m, sd
+                    for method in correction_methods:
+                        row[f'p_corrected_{method}'] = test.get(f'p_corrected_{method}')
+                        row[f'significant_{method}'] = test.get(f'significant_{method}')
+                    rows.append(row)
+    for community_idx, groups in results.get('within_groups_by_community', {}).items():
+        for group, segments in groups.items():
+            for segment, dirs in segments.items():
+                for direction, test in dirs.items():
+                    row = {'comparison': 'within group (across conditions)', 'community': community_idx + 1,
+                           'segment': segment, 'condition': ', '.join(test['speeds_tested']),
+                           'direction': direction, 'group': group,
+                           'test': test['test_name'], 'statistic': test['test_statistic'],
+                           'p_value': test['p_value'], 'n_subjects': test['n_subjects']}
+                    for condition, m in test['means'].items():
+                        row[f'{condition}_mean'] = m
+                    for method in correction_methods:
+                        row[f'p_corrected_{method}'] = test.get(f'p_corrected_{method}')
+                        row[f'significant_{method}'] = test.get(f'significant_{method}')
+                    rows.append(row)
+    if rows:
+        save_file.parent.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(rows).to_csv(save_file, index=False)
+        print(f"Saved {save_file.name}")
+
+
+def centrality_main(diagnosis, kinematics_list, task_names, tracking_systems, runs, pd_on, base_path, marker_list, result_base_path, full,
+                    correlation_method, consensus_communities):
+    """Run the centrality analysis (pipeline Step 5).
+
+    Parameters
+    ----------
+    diagnosis, kinematics_list, task_names, tracking_systems, runs, pd_on :
+        See the other ``*_main`` entry points / ``config.py``.
+    base_path : str or Path
+        Root data directory.
+    marker_list : list[str]
+        Marker names in more-/less-affected order (``MARKER_LIST_AFFECT``).
+    result_base_path : str or Path
+        Results folder.
+    full : bool
+        Full or directional kinectomes.
+    correlation_method : str
+        Correlation method of the kinectomes.
+    consensus_communities : list[set[str]]
+        Literature communities (``CONSENSUS_COMMUNITIES``).
+
+    Centrality settings are read from ``config.py`` (``CENTRALITY_*``,
+    ``REMOVE_OUTLIERS``, ``OUTLIER_IQR_K``).
+    The centrality values are saved under ``result_base_path/centrality/``
+    together with the settings they were computed with, and recomputed
+    whenever those settings change.
     """
-    
-    # Modify pickle path to distinguish between regular and community centrality,
-    # and between the three matrix modes.
-    # Fail loudly on an unrecognized mode. Without this, a value like 'std'
-    # would silently fall through to the averaging branch and produce mean
-    # centrality inside a folder named after the bad value.
-    _valid_modes = {'avg', 'std_of_centrality', 'centrality_of_std'}
-    if matrix_mode not in _valid_modes:
-        raise ValueError(
-            f"Unknown matrix_mode {matrix_mode!r}. "
-            f"Expected one of {sorted(_valid_modes)}. "
-            f"Note: 'std' is NOT valid here — centrality builds graphs per gait "
-            f"cycle, so you must choose 'std_of_centrality' (std of per-cycle "
-            f"centrality) or 'centrality_of_std' (centrality of the std kinectome)."
-        )
+    from config import (CENTRALITY_CONDITION_TASKS, CENTRALITY_CORRECTION_METHODS,
+                        CENTRALITY_PLOT_YLIM, CENTRALITY_WITHIN_COMMUNITY,
+                        EXCLUDE_MARKERS_BY_TASK, GRAPH_WEIGHT_OFFSET, KINECTOME_SAVE_PATH,
+                        MARKER_LIST_AFFECT, MATCH_SUBJECTS_ACROSS_TASKS, OUTLIER_IQR_K,
+                        REMOVE_OUTLIERS)
+
+    community_centrality = CENTRALITY_WITHIN_COMMUNITY
+
+    correction_methods = list(CENTRALITY_CORRECTION_METHODS)
+    if not correction_methods:
+        raise ValueError("config.CENTRALITY_CORRECTION_METHODS must list at least one method.")
+    condition_labels = list(CENTRALITY_CONDITION_TASKS.values())
+    if any('_' in label for label in condition_labels):
+        raise ValueError("The labels in config.CENTRALITY_CONDITION_TASKS must not contain '_' "
+                         "(they are part of the column names '{segment}_{label}_{direction}').")
 
     centrality_type = 'community' if community_centrality else 'regular'
-    centrality_pickle_path = Path(result_base_path, 'centrality', f'centrality_data_{correlation_method}_{centrality_type}_{matrix_mode}.pkl')
+    centrality_pickle_path = Path(result_base_path, 'centrality', f'centrality_data_{correlation_method}_{centrality_type}.pkl')
     centrality_pickle_path.parent.mkdir(parents=True, exist_ok=True)
 
-    if not centrality_pickle_path.exists():
+    # Age-matched groups per task (the same procedure as every other analysis)
+    task_disease_ids, task_control_ids = get_matched_groups_for_task(diagnosis, task_names)
 
-        # -------------------------------------------------------------------
-        # Subject selection — identical procedure to kinectome_characteristics.py
-        # get_matched_groups_for_task is the single source of truth for group
-        # matching. Matching is done PER TASK because not all subjects complete
-        # all tasks (greedy nearest-neighbour age matching inside groups.py).
-        # -------------------------------------------------------------------
-        from src.data_utils.groups import get_matched_groups_for_task
-        task_disease_ids, task_control_ids = get_matched_groups_for_task(diagnosis, task_names)
+    # Settings that change the centrality values but are not in the file name
+    settings = {
+        'format': 3,
+        'graph_weight_offset': GRAPH_WEIGHT_OFFSET,
+        'task_names': list(task_names),
+        'kinematics': list(kinematics_list),
+        'tracking_systems': list(tracking_systems),
+        'run': list(runs),
+        'pd_on': list(pd_on),
+        'full': full,
+        'match_subjects_across_tasks': MATCH_SUBJECTS_ACROSS_TASKS,
+        'disease_ids': {t: list(task_disease_ids.get(t, [])) for t in task_names},
+        'control_ids': {t: list(task_control_ids.get(t, [])) for t in task_names},
+        'marker_list': list(MARKER_LIST_AFFECT),
+        'excluded_markers': {t: list(EXCLUDE_MARKERS_BY_TASK.get(t, [])) for t in task_names},
+        'consensus_communities': [sorted(c) for c in consensus_communities],
+    }
 
-        # Union across tasks — used only to initialise the data structure.
-        # Per-task membership is enforced inside the loop below.
+    group_centrality_data = None
+    if centrality_pickle_path.exists():
+        with open(centrality_pickle_path, 'rb') as centrality_file:
+            saved = pickle.load(centrality_file)
+        saved_settings = saved.get('settings') if isinstance(saved, dict) else None
+        if saved_settings == settings:
+            group_centrality_data = saved['centrality']
+        else:
+            if saved_settings is None:
+                reason = "saved in an older format"
+            else:
+                changed = sorted(k for k in set(settings) | set(saved_settings)
+                                 if settings.get(k) != saved_settings.get(k))
+                reason = f"settings changed: {', '.join(changed)}"
+            print(f"Saved centrality values in {centrality_pickle_path.name} are out of date ({reason}) — recomputing.")
+
+    if group_centrality_data is None:
+        # All participants across tasks (data structure only); per-task group
+        # membership is enforced in the loop below
         all_disease_ids = sorted(set(s for ids in task_disease_ids.values() for s in ids))
         all_control_ids = sorted(set(s for ids in task_control_ids.values() for s in ids))
-        disease_sub_ids = all_disease_ids  # alias kept for the run-selection logic below
 
         group_name = f"{diagnosis[0][10:].capitalize()}"
 
-        # Initialize the data structure with subject IDs
         group_centrality_data = {group_name: {}, "Control": {}}
         for sub_id in all_disease_ids:
             group_centrality_data[group_name][sub_id] = {}
         for sub_id in all_control_ids:
             group_centrality_data["Control"][sub_id] = {}
-
-        # Config-driven marker exclusion (e.g. upper limb for dual tasks),
-        # applied at analysis time only — never during kinectome computation.
-        from config import KINECTOME_SAVE_PATH, EXCLUDE_MARKERS_BY_TASK, MARKER_LIST_AFFECT
-        from src.data_utils.data_loader import exclude_markers_from_kinectome
 
         for kinematics in kinematics_list:
             for sub_id in all_disease_ids + all_control_ids:
@@ -240,7 +356,7 @@ def centrality_main(diagnosis, kinematics_list, task_names, tracking_systems, ru
 
                 for tracksys in tracking_systems:
                     for task_name in task_names:
-                        # Per-task group membership: skip subjects not matched for this task
+                        # Skip participants not in this task's matched group
                         task_disease = task_disease_ids.get(task_name, [])
                         task_control = task_control_ids.get(task_name, [])
                         if group == group_name and sub_id not in task_disease:
@@ -248,26 +364,23 @@ def centrality_main(diagnosis, kinematics_list, task_names, tracking_systems, ru
                         if group == "Control" and sub_id not in task_control:
                             continue
 
-                        # Initialize task structure for this subject
                         if task_name not in group_centrality_data[group][sub_id]:
                             group_centrality_data[group][sub_id][task_name] = {}
 
                         for run in runs:
-                            if sub_id in pd_on:
+                            if sub_id in pd_on:  # measured 'on', but without 'run-on' in the file name
                                 run = 'on'
-                            elif sub_id not in disease_sub_ids:
+                            elif sub_id not in all_disease_ids:  # controls have no run
                                 run = None
-                            else:
-                                run = run
 
-                            kinectomes = load_kinectomes(KINECTOME_SAVE_PATH, sub_id, task_name, tracksys, 
+                            kinectomes = load_kinectomes(KINECTOME_SAVE_PATH, sub_id, task_name, tracksys,
                                                          run, kinematics, full, correlation_method)
 
                             if kinectomes is None:
                                 continue
 
                             # Strip excluded markers (e.g. upper limb for dual tasks)
-                            # and build the task-specific marker list to match.
+                            # and build the matching task-specific marker list
                             current_markers = MARKER_LIST_AFFECT.copy()
                             exclude = EXCLUDE_MARKERS_BY_TASK.get(task_name, [])
                             if exclude:
@@ -277,44 +390,19 @@ def centrality_main(diagnosis, kinematics_list, task_names, tracking_systems, ru
                                     reduced.append(k_reduced)
                                 kinectomes = reduced
 
-                            # Build graphs with the marker list that matches the
-                            # (possibly reduced) kinectome, not the global one.
-                            graphs = all_graphs_for_subject(kinectomes, current_markers, bound_value=None)
+                            # Graphs with the marker list that matches the (reduced) kinectome
+                            graphs = all_graphs_for_subject(kinectomes, current_markers)
                             subject_average_weights = {}
 
-                            # Direction keys from the graphs themselves:
-                            # ['full'] for full kinectomes, ['AP','ML','V'] otherwise.
+                            # ['full'] for full kinectomes, ['AP','ML','V'] otherwise
                             directions = list(graphs.keys()) if graphs else []
 
-                            # Precompute the per-direction std kinectome graph for mode B.
-                            # (std across cycles of the raw kinectome, then one graph.)
-                            std_graphs = None
-                            if matrix_mode == 'centrality_of_std':
-                                if kinectomes and len(kinectomes) > 1:
-                                    std_kinectome = np.std(np.stack(kinectomes, axis=0), axis=0)
-                                    std_graphs = all_graphs_for_subject([std_kinectome], current_markers, bound_value=None)
-                                else:
-                                    std_graphs = None
-
                             for direction in directions:
-                                if matrix_mode == 'centrality_of_std':
-                                    # Mode B: centrality of the single std-kinectome graph.
-                                    if not std_graphs or not std_graphs.get(direction):
-                                        continue
-                                    std_graph = std_graphs[direction][0]
-                                    if community_centrality:
-                                        weights = community_weighted_degree_centrality(std_graph, consensus_communities)
-                                    else:
-                                        weights = weighted_degree_centrality(std_graph)
-                                    subject_average_weights[direction] = weights
-                                    continue
-
                                 direction_graphs = graphs[direction]
                                 if not direction_graphs:
                                     continue
                                 total_weights = []
                                 for current_graph in direction_graphs:
-                                    # Choose centrality calculation method based on community_centrality flag
                                     if community_centrality:
                                         weights = community_weighted_degree_centrality(current_graph, consensus_communities)
                                     else:
@@ -322,18 +410,11 @@ def centrality_main(diagnosis, kinematics_list, task_names, tracking_systems, ru
                                     total_weights.append(weights)
                                 if not total_weights:
                                     continue
-                                if matrix_mode == 'std_of_centrality':
-                                    # Mode A: stride-to-stride variability of centrality.
-                                    # Needs ≥2 cycles for a meaningful std.
-                                    if len(total_weights) < 2:
-                                        continue
-                                    agg_weights = {node: np.std([w[node] for w in total_weights]) for node in total_weights[0]}
-                                else:
-                                    # Default 'avg': mean centrality across cycles (original behaviour).
-                                    agg_weights = {node: np.mean([w[node] for w in total_weights]) for node in total_weights[0]}
-                                subject_average_weights[direction] = agg_weights
+                                # Mean centrality across gait cycles
+                                subject_average_weights[direction] = {
+                                    node: np.mean([w[node] for w in total_weights]) for node in total_weights[0]}
 
-                            # Store individual subject data for each node
+                            # Store this participant's values per node
                             for direction in directions:
                                 if direction not in subject_average_weights:
                                     continue
@@ -342,7 +423,7 @@ def centrality_main(diagnosis, kinematics_list, task_names, tracking_systems, ru
                                 for node in subject_average_weights[direction]:
                                     group_centrality_data[group][sub_id][task_name][direction][node] = subject_average_weights[direction][node]
 
-        # Diagnostic: count how many real (finite) centrality values were stored.
+        # Number of finite centrality values stored
         _n_values = 0
         for grp in group_centrality_data:
             for sid in group_centrality_data[grp]:
@@ -351,17 +432,16 @@ def centrality_main(diagnosis, kinematics_list, task_names, tracking_systems, ru
                         for node, v in group_centrality_data[grp][sid][tsk][d].items():
                             if v is not None and np.isfinite(v):
                                 _n_values += 1
-        print(f"[centrality:{matrix_mode}] stored {_n_values} finite centrality values "
+        print(f"[centrality] stored {_n_values} finite centrality values "
               f"across {len(group_centrality_data.get(group_name, {}))} {group_name} "
               f"+ {len(group_centrality_data.get('Control', {}))} Control subjects")
         if _n_values == 0:
             print("[centrality] WARNING: no centrality values were computed — "
-                  "check that load_kinectomes is finding files and all_graphs_for_subject "
-                  "returns non-empty graphs for these subjects/tasks. For std modes, also "
-                  "check that subjects have >1 gait cycle.")
+                  "check that load_kinectomes finds files and all_graphs_for_subject "
+                  "returns non-empty graphs for these subjects/tasks.")
 
-        # Drop subjects/tasks that ended up with no usable data so the CSV and
-        # downstream stats only see real observations.
+        # Drop participants/tasks without usable data, so the CSV and the
+        # statistics only see real observations
         for grp in list(group_centrality_data.keys()):
             for sid in list(group_centrality_data[grp].keys()):
                 for tsk in list(group_centrality_data[grp][sid].keys()):
@@ -370,74 +450,56 @@ def centrality_main(diagnosis, kinematics_list, task_names, tracking_systems, ru
                 if not group_centrality_data[grp][sid]:
                     del group_centrality_data[grp][sid]
 
-        with open (centrality_pickle_path, 'wb') as centrality_file:
-            pickle.dump(group_centrality_data, centrality_file)
+        with open(centrality_pickle_path, 'wb') as centrality_file:
+            pickle.dump({'settings': settings, 'centrality': group_centrality_data}, centrality_file)
 
-    else:
-        with open (centrality_pickle_path, 'rb') as centrality_file:
-            group_centrality_data = pickle.load(centrality_file)
+    csv_save_path, centrality_df = export_centrality_to_csv(
+        group_centrality_data, CENTRALITY_CONDITION_TASKS,
+        save_path=Path(result_base_path) / "centrality" / "csv",
+    )
 
-        # Guard against a stale pickle written by an older run (e.g. the old
-        # NaN-filling code): if it holds no finite values, it is unusable and
-        # would silently produce an all-NaN CSV and empty statistics.
-        _has_values = any(
-            v is not None and np.isfinite(v)
-            for grp in group_centrality_data.values()
-            for sid in grp.values()
-            for tsk in sid.values()
-            for d in tsk.values()
-            for v in d.values()
-        )
-        if not _has_values:
-            raise RuntimeError(
-                f"Loaded centrality pickle contains no finite values: "
-                f"{centrality_pickle_path}\n"
-                f"This is a stale file from a previous run. Delete it and re-run "
-                f"so the data is recomputed with the current code."
-            )
-
-    csv_save_path, centrality_df = export_centrality_to_csv(group_centrality_data, matrix_mode=matrix_mode)
-
-    # Diagnostic: how much real data reached the DataFrame the stats will use.
+    # How much data reached the DataFrame used by the statistics
     _value_cols = [c for c in centrality_df.columns if c not in ('group', 'subject_id')]
     _n_finite = int(centrality_df[_value_cols].notna().to_numpy().sum())
-    print(f"[centrality:{matrix_mode}] DataFrame: {len(centrality_df)} subjects, "
-          f"{_n_finite} finite values across {len(_value_cols)} segment/speed/direction columns")
+    print(f"[centrality] DataFrame: {len(centrality_df)} subjects, "
+          f"{_n_finite} finite values across {len(_value_cols)} segment/condition/direction columns")
     if _n_finite == 0:
         print("[centrality] WARNING: DataFrame is all-NaN — no task data reached the "
-              "DataFrame. Check that the pickle was rebuilt and that task_names are set.")
+              "DataFrame. Check that task_names are set.")
 
-    # Determine which task columns are actually present in the DataFrame.
-    speed_prefixes = ['pref', 'slow', 'fast']
+    # Task labels present in the DataFrame (column format: {segment}_{task label}_{direction})
     present_prefixes = set()
     for c in _value_cols:
-        # column format: {segment}_{task_prefix}_{direction}
         parts = c.rsplit('_', 2)
         if len(parts) == 3:
             present_prefixes.add(parts[1])
 
-    speed_present = [p for p in speed_prefixes if p in present_prefixes]
-    other_present = sorted(p for p in present_prefixes if p not in speed_prefixes)
+    condition_present = [p for p in condition_labels if p in present_prefixes]
+    other_present = sorted(p for p in present_prefixes if p not in condition_labels)
 
-    # --- Speed-based analysis (walkPreferred / walkSlow / walkFast) ---
-    # Only run the speed-oriented statistics + plots if speed columns exist.
-    if speed_present:
+    # --- Condition tasks (e.g. walking speeds): between and within groups ---
+    if condition_present:
         results = analyze_centrality_statistics_by_community(
-            centrality_df, consensus_communities, alpha=0.05,
-            correction_methods=['fdr_bh'], n_bootstrap=1000, use_bootstrap=False
+            centrality_df, consensus_communities, condition_labels, alpha=0.05,
+            correction_methods=correction_methods,
+            remove_outliers=REMOVE_OUTLIERS, outlier_k=OUTLIER_IQR_K,
         )
-        # TO DO: save dir as global variable
+        statistics_to_csv(results, correction_methods,
+                          Path(result_base_path) / "centrality" / "csv" / "centrality_statistics.csv")
         plot_community_nodal_strength(
             centrality_df, consensus_communities, results,
-            save_dir=Path(result_base_path) / "community_plots" / matrix_mode
+            save_dir=Path(result_base_path) / "community_plots",
+            conditions=condition_labels, correction_method=correction_methods[0],
+            y_limits=CENTRALITY_PLOT_YLIM,
         )
 
-    # --- Single-condition tasks (e.g. walkStroop): no speed axis ---
-    # These have one box per group per segment and only between-group tests.
+    # --- Every other task (e.g. walkStroop): between groups only ---
     for task_prefix in other_present:
         plot_community_nodal_strength_single_task(
             centrality_df, consensus_communities, task_prefix,
-            save_dir=Path(result_base_path) / "community_plots" / matrix_mode / task_prefix
+            save_dir=Path(result_base_path) / "community_plots" / task_prefix,
+            correction_method=correction_methods[0],
+            remove_outliers=REMOVE_OUTLIERS, outlier_k=OUTLIER_IQR_K,
         )
 
     return

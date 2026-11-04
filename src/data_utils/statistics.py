@@ -1,15 +1,25 @@
+"""
+statistics.py — Shared statistics helpers and the centrality statistics.
+=========================================================================
+
+- ``iqr_keep_mask`` / ``remove_outliers_within_groups``: the outlier rule used
+  by every participant-level group comparison of the pipeline
+  (``REMOVE_OUTLIERS``, ``OUTLIER_IQR_K``): within each group, values outside
+  [Q1 - k*IQR, Q3 + k*IQR] are removed.
+- ``analyze_centrality_statistics_by_community``: centrality between groups
+  and across conditions (e.g. walking speeds), separately within each
+  literature community, with multiple-comparison correction within each
+  community.
+"""
+
 import numpy as np
 import pandas as pd
-import os
-from matplotlib.patches import Patch
-import matplotlib.pyplot as plt
 from scipy import stats
-from scipy.stats import f_oneway, ttest_ind, mannwhitneyu, kruskal, friedmanchisquare
-from statsmodels.stats.multitest import multipletests
+from scipy.stats import f_oneway, friedmanchisquare, kruskal, mannwhitneyu, ttest_ind
 from statsmodels.stats.anova import AnovaRM
-from statsmodels.stats.multicomp import pairwise_tukeyhsd
+from statsmodels.stats.multitest import multipletests
 
-#used
+
 def check_normality(data, alpha=0.05):
     """
     Check normality using Shapiro-Wilk test.
@@ -24,7 +34,7 @@ def check_normality(data, alpha=0.05):
     except:
         return True  # Assume normal if test fails
 
-#used
+
 def check_equal_variances(groups, alpha=0.05):
     """
     Check equal variances using Levene's test.
@@ -39,19 +49,64 @@ def check_equal_variances(groups, alpha=0.05):
     except:
         return True  # Assume equal variances if test fails
 
-#used
-def remove_outliers_iqr(data, k=1.5):
-    """Remove outliers using IQR method"""
-    if len(data) == 0:
-        return data
-    Q1 = data.quantile(0.25)
-    Q3 = data.quantile(0.75)
-    IQR = Q3 - Q1
-    lower_bound = Q1 - k * IQR
-    upper_bound = Q3 + k * IQR
-    return data[(data >= lower_bound) & (data <= upper_bound)]
 
-#used
+def iqr_keep_mask(values, k):
+    """Boolean mask of the values to keep under the IQR outlier rule.
+
+    A value is kept if it lies within [Q1 - k*IQR, Q3 + k*IQR] (quartiles with
+    linear interpolation). NaN values are never kept. If the IQR is 0 (e.g. a
+    count that is identical for most participants), no value is removed,
+    because the rule is not defined without spread.
+
+    Parameters
+    ----------
+    values : array-like
+        Values of ONE group.
+    k : float
+        IQR multiplier (``OUTLIER_IQR_K``).
+
+    Returns
+    -------
+    np.ndarray of bool
+    """
+    v = np.asarray(values, dtype=float)
+    finite = ~np.isnan(v)
+    if finite.sum() == 0:
+        return finite
+    q1, q3 = np.percentile(v[finite], [25, 75])
+    iqr = q3 - q1
+    if iqr == 0:
+        return finite
+    return finite & (v >= q1 - k * iqr) & (v <= q3 + k * iqr)
+
+
+def remove_outliers_within_groups(values_by_group, k):
+    """Apply :func:`iqr_keep_mask` separately within each group.
+
+    Parameters
+    ----------
+    values_by_group : dict
+        ``{group: array-like of values}``.
+    k : float
+        IQR multiplier (``OUTLIER_IQR_K``).
+
+    Returns
+    -------
+    cleaned : dict
+        ``{group: np.ndarray}`` without outliers (and without NaN).
+    n_removed : dict
+        ``{group: number of outliers removed}``.
+    """
+    cleaned, n_removed = {}, {}
+    for group, values in values_by_group.items():
+        v = np.asarray(values, dtype=float)
+        v = v[~np.isnan(v)]
+        keep = iqr_keep_mask(v, k)
+        cleaned[group] = v[keep]
+        n_removed[group] = int((~keep).sum())
+    return cleaned, n_removed
+
+
 def perform_pairwise_posthoc(data_long, dependent_var='value', subject_var='subject_id', 
                             factor_var='speed', alpha=0.05):
     """
@@ -120,7 +175,7 @@ def perform_pairwise_posthoc(data_long, dependent_var='value', subject_var='subj
     
     return pairwise_results
 
-#used
+
 def perform_between_group_comparison(group_data, group_labels, alpha=0.05):
     """
     Perform appropriate statistical test between groups.
@@ -180,32 +235,47 @@ def perform_between_group_comparison(group_data, group_labels, alpha=0.05):
         'all_normal': all_normal
     }
 
-#used
-def analyze_centrality_statistics_by_community(df, consensus_communities, alpha=0.05, 
-                                               correction_methods=['fdr_bh'], 
-                                               n_bootstrap=1000, use_bootstrap=True):
-    """
-    Perform statistical analysis on centrality data with multiple comparison corrections
-    applied separately within each community.
-    
-    Parameters:
-    -----------
-    df : pandas.DataFrame
-        DataFrame with centrality data (output from export_centrality_to_single_csv)
-    consensus_communities : list of sets
-        List of sets containing body segments for each community
+
+def analyze_centrality_statistics_by_community(df, consensus_communities, conditions, alpha=0.05,
+                                               correction_methods=('fdr_bh',),
+                                               remove_outliers=True, outlier_k=1.5):
+    """Centrality statistics with multiple-comparison correction within each community.
+
+    1. Between groups, per segment, condition and direction (t-test or
+       Mann-Whitney U, see :func:`perform_between_group_comparison`).
+    2. Within each group, across conditions, per segment and direction
+       (repeated-measures ANOVA if every condition is normally distributed,
+       otherwise Friedman test), with Wilcoxon post-hoc tests (Bonferroni)
+       for significant results.
+
+    Segments belong to a community by their base marker name, so full
+    kinectomes (segments 'head_AP', 'head_ML', ...) and directional ones
+    (segment 'head') are handled alike.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Output of ``centrality.export_centrality_to_csv`` (columns
+        ``group``, ``subject_id`` and ``{segment}_{condition}_{direction}``).
+    consensus_communities : list[set[str]]
+        Literature communities (``CONSENSUS_COMMUNITIES``).
+    conditions : list[str]
+        Condition labels (values of ``CENTRALITY_CONDITION_TASKS``).
     alpha : float
-        Significance level (default: 0.05)
-    correction_methods : list
-        Multiple comparison correction methods to apply
-    n_bootstrap : int
-        Number of bootstrap iterations
-    use_bootstrap : bool
-        Whether to use bootstrap analysis
-    
-    Returns:
-    --------
-    dict : Dictionary containing all statistical results organized by community
+        Significance level.
+    correction_methods : list[str]
+        ``statsmodels`` ``multipletests`` methods (``CENTRALITY_CORRECTION_METHODS``).
+    remove_outliers : bool
+        Within each group, set values outside ``outlier_k`` x IQR of each
+        column to NaN first (``REMOVE_OUTLIERS``).
+    outlier_k : float
+        IQR multiplier (``OUTLIER_IQR_K``).
+
+    Returns
+    -------
+    dict
+        ``between_groups_by_community``, ``within_groups_by_community`` and
+        ``summary_by_community``, keyed by community index.
     """
     
     # Extract segment names and create combinations
@@ -218,15 +288,18 @@ def analyze_centrality_statistics_by_community(df, consensus_communities, alpha=
             segments.add(segment)
     
     segments = sorted(segments)
-    speeds = ['pref', 'slow', 'fast']
-    directions = ['AP', 'ML', 'V']
+    speeds = list(conditions)
+    # Directions present in the columns: 'full' or AP/ML/V
+    present_dirs = {col.rsplit('_', 1)[-1] for col in data_columns}
+    directions = [d for d in ['AP', 'ML', 'V', 'full'] if d in present_dirs]
     groups = df['group'].unique()
-    
-    # Create mapping of segments to communities
-    segment_to_community = {}
-    for i, community in enumerate(consensus_communities):
-        for segment in community:
-            segment_to_community[segment] = i
+
+    def _base_of(segment):
+        """Base marker name ('head_AP' -> 'head')."""
+        for ax in ('_AP', '_ML', '_V'):
+            if segment.endswith(ax):
+                return segment[:-len(ax)]
+        return segment
     
     results = {
         'between_groups_by_community': {},
@@ -239,23 +312,26 @@ def analyze_centrality_statistics_by_community(df, consensus_communities, alpha=
     print("=" * 80)
     
 
-    # Remove outliers from centrality data
-    print("Removing outliers from centrality data...")
-    data_columns = [col for col in df.columns if col not in ['group', 'subject_id']]
-    df_clean = df.copy()
+    # Outlier removal within each group (values outside outlier_k x IQR -> NaN)
+    if remove_outliers:
+        print(f"Removing outliers within each group (IQR x {outlier_k})...")
+        data_columns = [col for col in df.columns if col not in ['group', 'subject_id']]
+        df_clean = df.copy()
 
-    for col in data_columns:
-        if df_clean[col].dtype in ['float64', 'int64']:
-            original_count = df_clean[col].notna().sum()
-            df_clean[col] = remove_outliers_iqr(df_clean[col])
-            final_count = df_clean[col].notna().sum()
-            removed_count = original_count - final_count
-            if removed_count > 0:
-                print(f"  {col}: removed {removed_count} outliers ({removed_count/original_count*100:.1f}%)")
+        for col in data_columns:
+            if df_clean[col].dtype in ['float64', 'int64']:
+                original_count = df_clean[col].notna().sum()
+                for group in groups:
+                    rows = df_clean['group'] == group
+                    keep = iqr_keep_mask(df_clean.loc[rows, col].values, outlier_k)
+                    df_clean.loc[rows, col] = df_clean.loc[rows, col].where(keep)
+                final_count = df_clean[col].notna().sum()
+                removed_count = original_count - final_count
+                if removed_count > 0:
+                    print(f"  {col}: removed {removed_count} outliers ({removed_count/original_count*100:.1f}%)")
 
-    # Use cleaned dataframe for analysis
-    df = df_clean
-    print(f"Outlier removal complete. Original shape: {df.shape}")
+        df = df_clean
+        print(f"Outlier removal complete. Shape: {df.shape}")
 
     # Process each community separately
     for community_idx, community in enumerate(consensus_communities):
@@ -272,9 +348,9 @@ def analyze_centrality_statistics_by_community(df, consensus_communities, alpha=
         between_group_tests = []
         
         for segment in segments:
-            if segment not in community:
+            if _base_of(segment) not in community:
                 continue
-                
+
             results['between_groups_by_community'][community_idx][segment] = {}
             
             for speed in speeds:
@@ -301,12 +377,7 @@ def analyze_centrality_statistics_by_community(df, consensus_communities, alpha=
                     if len(group_data) < 2:
                         continue
                     
-                    # Perform statistical test
-                    if use_bootstrap:
-                        test_result = perform_between_group_comparison_with_iterative_bootstrap(
-                            group_data, group_labels, alpha, n_bootstrap, col_name)
-                    else:
-                        test_result = perform_between_group_comparison(group_data, group_labels, alpha)
+                    test_result = perform_between_group_comparison(group_data, group_labels, alpha)
                     
                     if test_result:
                         test_result['variable'] = col_name
@@ -328,12 +399,8 @@ def analyze_centrality_statistics_by_community(df, consensus_communities, alpha=
                     
                     for i, test in enumerate(between_group_tests):
                         sig = "Yes" if rejected[i] else "No"
-                        bootstrap_info = ""
-                        if 'iterative_bootstrap' in test:
-                            bootstrap_info = f" | Bootstrap p: {test['bootstrap_p_value']:.4f}"
-                        
                         print(f"{test['variable']:<25} {test['test_name']:<20} {test['test_statistic']:<12.3f} "
-                              f"{test['p_value']:<12.4f} {p_corrected[i]:<12.4f} {sig:<12}{bootstrap_info}")
+                              f"{test['p_value']:<12.4f} {p_corrected[i]:<12.4f} {sig:<12}")
                         
                         # Add corrected results to the test info
                         test[f'p_corrected_{method}'] = p_corrected[i]
@@ -353,9 +420,9 @@ def analyze_centrality_statistics_by_community(df, consensus_communities, alpha=
             group_df = df[df['group'] == group].copy()
             
             for segment in segments:
-                if segment not in community:
+                if _base_of(segment) not in community:
                     continue
-                    
+
                 results['within_groups_by_community'][community_idx][group][segment] = {}
                 
                 for direction in directions:
@@ -445,14 +512,6 @@ def analyze_centrality_statistics_by_community(df, consensus_communities, alpha=
                         
                         results['within_groups_by_community'][community_idx][group][segment][direction] = test_info
                         within_group_tests.append(test_info)
-                        
-                        # Add bootstrap if requested
-                        if use_bootstrap:
-                            bootstrap_within_result = perform_within_group_iterative_bootstrap(rm_df, n_bootstrap, alpha)
-                            if bootstrap_within_result is not None:
-                                test_info['bootstrap_within'] = bootstrap_within_result
-                                test_info['bootstrap_p_value'] = bootstrap_within_result['p_values'][-1]
-                                test_info['bootstrap_significant'] = bootstrap_within_result['p_values'][-1] < alpha
                     
                     except Exception as e:
                         print(f"Error in repeated measures analysis for {group} - {segment}_{direction}: {e}")
@@ -472,12 +531,8 @@ def analyze_centrality_statistics_by_community(df, consensus_communities, alpha=
                     
                     for i, test in enumerate(within_group_tests):
                         sig = "Yes" if rejected[i] else "No"
-                        bootstrap_info = ""
-                        if 'bootstrap_within' in test:
-                            bootstrap_info = f" | Bootstrap p: {test['bootstrap_p_value']:.4f}"
-                        
                         print(f"{test['group']:<12} {test['variable']:<18} {test['test_name']:<20} "
-                              f"{test['test_statistic']:<12.3f} {test['p_value']:<12.4f} {p_corrected[i]:<12.4f} {sig:<12}{bootstrap_info}")
+                              f"{test['test_statistic']:<12.3f} {test['p_value']:<12.4f} {p_corrected[i]:<12.4f} {sig:<12}")
                         
                         # Add corrected results
                         test[f'p_corrected_{method}'] = p_corrected[i]
@@ -553,610 +608,8 @@ def analyze_centrality_statistics_by_community(df, consensus_communities, alpha=
             'n_between_group_tests': len([test for test in between_group_tests if test['community'] == community_idx]),
             'n_within_group_tests': len([test for test in within_group_tests if test['community'] == community_idx]),
             'segments': list(community),
-            'correction_methods': correction_methods,
+            'correction_methods': list(correction_methods),
             'alpha': alpha
         }
     
     return results
-
-#used in centrality
-def perform_within_group_iterative_bootstrap(rm_df, n_bootstrap=1000, alpha=0.05):
-    """
-    Perform iterative bootstrap analysis for within-group repeated measures data.
-    
-    Parameters:
-    -----------
-    rm_df : pandas.DataFrame
-        Long-format dataframe with columns: subject_id, speed, value
-    n_bootstrap : int
-        Number of bootstrap iterations per sample size
-    alpha : float
-        Significance level
-    
-    Returns:
-    --------
-    dict : Bootstrap results across all sample sizes
-    """
-    
-    # Get unique speeds and calculate original statistics
-    speeds = sorted(rm_df['speed'].unique())
-    if len(speeds) < 2:
-        return None
-    
-    # Calculate original means for each speed
-    original_means = rm_df.groupby('speed')['value'].mean().to_dict()
-    
-    # Get subjects with complete data (all speeds)
-    subject_counts = rm_df.groupby('subject_id')['speed'].count()
-    complete_subjects = subject_counts[subject_counts == len(speeds)].index.tolist()
-    rm_df_complete = rm_df[rm_df['subject_id'].isin(complete_subjects)].copy()
-    
-    if len(complete_subjects) < 3:
-        return None
-    
-    # Sample size fractions to test (10% to 90%)
-    sample_fractions = np.arange(0.1, 1.0, 0.1)
-    
-    results = {
-        'original_means': original_means,
-        'sample_fractions': sample_fractions,
-        'bootstrap_means_by_speed': {speed: [] for speed in speeds},
-        'bootstrap_stds_by_speed': {speed: [] for speed in speeds},
-        'bootstrap_diffs_all': [],  # For pairwise differences if 2 speeds
-        'f_statistics': [],  # For ANOVA if >2 speeds
-        'p_values': [],
-        'speeds': speeds,
-        'complete_subjects': complete_subjects,
-        'n_complete_subjects': len(complete_subjects),
-        'n_bootstrap': n_bootstrap
-    }
-    
-    for i, fraction in enumerate(sample_fractions):
-        print(f"      Within-group bootstrapping at {int(fraction*100)}% sample size ({i+1}/{len(sample_fractions)})...")
-        
-        n_subjects_sample = max(2, int(len(complete_subjects) * fraction))
-        
-        bootstrap_means_per_speed = {speed: [] for speed in speeds}
-        bootstrap_f_stats = []
-        bootstrap_diffs = []  # For pairwise comparison if only 2 speeds
-        
-        for boot_iter in range(n_bootstrap):
-            # Sample subjects with replacement
-            sampled_subjects = np.random.choice(complete_subjects, size=n_subjects_sample, replace=True)
-            
-            # Get data for sampled subjects
-            boot_data = rm_df_complete[rm_df_complete['subject_id'].isin(sampled_subjects)]
-            
-            # Calculate means for each speed in this bootstrap sample
-            boot_means = boot_data.groupby('speed')['value'].mean()
-            
-            for speed in speeds:
-                bootstrap_means_per_speed[speed].append(boot_means[speed])
-            
-            # If only 2 speeds, calculate pairwise difference
-            if len(speeds) == 2:
-                diff = boot_means[speeds[0]] - boot_means[speeds[1]]
-                bootstrap_diffs.append(diff)
-            
-            # If more than 2 speeds, calculate F-statistic (simplified ANOVA)
-            elif len(speeds) > 2:
-                try:
-                    # Simple one-way ANOVA F-statistic calculation
-                    speed_groups = [boot_data[boot_data['speed'] == speed]['value'].values for speed in speeds]
-                    f_stat, _ = stats.f_oneway(*speed_groups)
-                    if not np.isnan(f_stat):
-                        bootstrap_f_stats.append(f_stat)
-                except:
-                    pass
-        
-        # Store bootstrap means and stds for each speed
-        for speed in speeds:
-            results['bootstrap_means_by_speed'][speed].append(np.mean(bootstrap_means_per_speed[speed]))
-            results['bootstrap_stds_by_speed'][speed].append(np.std(bootstrap_means_per_speed[speed]))
-        
-        # Calculate p-value based on test type
-        if len(speeds) == 2:
-            # For pairwise comparison
-            original_diff = original_means[speeds[0]] - original_means[speeds[1]]
-            bootstrap_diffs = np.array(bootstrap_diffs)
-            
-            # Two-tailed test
-            if original_diff >= 0:
-                p_value = 2 * np.mean(bootstrap_diffs <= -abs(original_diff))
-            else:
-                p_value = 2 * np.mean(bootstrap_diffs >= abs(original_diff))
-            p_value = min(p_value, 1.0)
-            
-            results['bootstrap_diffs_all'].append(bootstrap_diffs)
-            
-        else:
-            # For ANOVA-like comparison
-            if bootstrap_f_stats:
-                # Calculate original F-statistic
-                original_speed_groups = [rm_df_complete[rm_df_complete['speed'] == speed]['value'].values for speed in speeds]
-                original_f, original_p = stats.f_oneway(*original_speed_groups)
-                
-                # Bootstrap p-value: proportion of bootstrap F-stats >= original F
-                p_value = np.mean(np.array(bootstrap_f_stats) >= original_f)
-                results['f_statistics'].append(np.mean(bootstrap_f_stats))
-            else:
-                p_value = 1.0
-                results['f_statistics'].append(0.0)
-        
-        results['p_values'].append(p_value)
-    
-    return results
-
-#used in centrality
-def create_within_group_bootstrap_plot(bootstrap_result, group_name, variable_name, save_path, correction_method=''):
-    """
-    Create comprehensive within-group bootstrap analysis plots.
-    
-    Parameters:
-    -----------
-    bootstrap_result : dict
-        Result from perform_within_group_iterative_bootstrap
-    group_name : str
-        Name of the group
-    variable_name : str
-        Name of the variable being tested
-    save_path : str
-        Path to save the plot
-    correction_method : str
-        Correction method used
-    """
-    
-    fig = plt.figure(figsize=(20, 12))
-    
-    sample_fractions = bootstrap_result['sample_fractions']
-    sample_sizes_pct = sample_fractions * 100
-    speeds = bootstrap_result['speeds']
-    colors = plt.cm.Set1(np.linspace(0, 1, len(speeds)))
-    
-    # Plot 1: Bootstrap Means Stability for Each Speed
-    ax1 = plt.subplot(3, 3, 1)
-    for speed, color in zip(speeds, colors):
-        means = bootstrap_result['bootstrap_means_by_speed'][speed]
-        stds = bootstrap_result['bootstrap_stds_by_speed'][speed]
-        
-        ax1.plot(sample_sizes_pct, means, 'o-', color=color, linewidth=2, markersize=6, label=f'{speed}')
-        ax1.fill_between(sample_sizes_pct, 
-                         np.array(means) - np.array(stds), 
-                         np.array(means) + np.array(stds), 
-                         alpha=0.2, color=color)
-        
-        # Add original mean line
-        original_mean = bootstrap_result['original_means'][speed]
-        ax1.axhline(y=original_mean, color=color, linestyle='--', alpha=0.7)
-    
-    ax1.set_xlabel('Sample Size (%)')
-    ax1.set_ylabel('Bootstrap Mean')
-    ax1.set_title(f'Speed Means Stability vs Sample Size\n{group_name} - {variable_name}')
-    ax1.legend()
-    ax1.grid(True, alpha=0.3)
-    
-    # Plot 2: P-value Stability
-    ax2 = plt.subplot(3, 3, 2)
-    ax2.plot(sample_sizes_pct, bootstrap_result['p_values'], 'ro-', linewidth=2, markersize=6)
-    ax2.axhline(y=0.05, color='red', linestyle='--', alpha=0.7, label='α = 0.05')
-    ax2.set_xlabel('Sample Size (%)')
-    ax2.set_ylabel('P-value')
-    ax2.set_title('P-value Stability vs Sample Size')
-    ax2.legend()
-    ax2.grid(True, alpha=0.3)
-    ax2.set_ylim(0, min(1.0, max(bootstrap_result['p_values']) * 1.1))
-    
-    # Plot 3: Standard Deviation by Speed
-    ax3 = plt.subplot(3, 3, 3)
-    for speed, color in zip(speeds, colors):
-        stds = bootstrap_result['bootstrap_stds_by_speed'][speed]
-        ax3.plot(sample_sizes_pct, stds, 'o-', color=color, linewidth=2, markersize=6, label=f'{speed}')
-    
-    ax3.set_xlabel('Sample Size (%)')
-    ax3.set_ylabel('Bootstrap Standard Deviation')
-    ax3.set_title('Bootstrap Variability by Speed')
-    ax3.legend()
-    ax3.grid(True, alpha=0.3)
-    
-    # Plots 4-6: Distribution plots for pairwise differences (if 2 speeds) at 10%, 50%, 90%
-    if len(speeds) == 2 and bootstrap_result['bootstrap_diffs_all']:
-        sample_indices = [0, 4, 8]  # 10%, 50%, 90%
-        sample_labels = ['10%', '50%', '90%']
-        plot_colors = ['lightcoral', 'lightblue', 'lightgreen']
-        
-        original_diff = bootstrap_result['original_means'][speeds[0]] - bootstrap_result['original_means'][speeds[1]]
-        
-        for i, (idx, label, color) in enumerate(zip(sample_indices, sample_labels, plot_colors)):
-            if idx < len(bootstrap_result['bootstrap_diffs_all']):
-                ax = plt.subplot(3, 3, 4 + i)
-                bootstrap_diffs = bootstrap_result['bootstrap_diffs_all'][idx]
-                
-                ax.hist(bootstrap_diffs, bins=50, alpha=0.7, density=True, color=color, edgecolor='black')
-                ax.axvline(original_diff, color='red', linestyle='--', linewidth=2, 
-                          label=f'Observed: {original_diff:.3f}')
-                ax.axvline(np.mean(bootstrap_diffs), color='blue', linestyle='-', linewidth=2,
-                          label=f'Bootstrap Mean: {np.mean(bootstrap_diffs):.3f}')
-                
-                ax.set_xlabel(f'Difference ({speeds[0]} - {speeds[1]})')
-                ax.set_ylabel('Density')
-                n_subjects = int(sample_fractions[idx] * bootstrap_result['n_complete_subjects'])
-                ax.set_title(f'Bootstrap Distribution ({label} sample size)\nn={n_subjects} | p={bootstrap_result["p_values"][idx]:.4f}')
-                ax.legend(fontsize=8)
-                ax.grid(True, alpha=0.3)
-    
-    # Plot 7: Bar plot of final means with error bars
-    ax7 = plt.subplot(3, 3, 7)
-    final_means = [bootstrap_result['bootstrap_means_by_speed'][speed][-1] for speed in speeds]
-    final_stds = [bootstrap_result['bootstrap_stds_by_speed'][speed][-1] for speed in speeds]
-    original_means_list = [bootstrap_result['original_means'][speed] for speed in speeds]
-    
-    x_pos = np.arange(len(speeds))
-    width = 0.35
-    
-    ax7.bar(x_pos - width/2, original_means_list, width, label='Original', alpha=0.7, color='gray')
-    ax7.bar(x_pos + width/2, final_means, width, yerr=final_stds, label='Bootstrap (90%)', alpha=0.7, capsize=5)
-    
-    ax7.set_xlabel('Speed Condition')
-    ax7.set_ylabel('Mean Value')
-    ax7.set_title('Original vs Bootstrap Means (90% sample)')
-    ax7.set_xticks(x_pos)
-    ax7.set_xticklabels(speeds)
-    ax7.legend()
-    ax7.grid(True, alpha=0.3)
-    
-    # Plot 8: Summary statistics
-    ax8 = plt.subplot(3, 3, 8)
-    ax8.axis('off')
-    
-    correction_info = f" ({correction_method.upper()} corrected)" if correction_method else ""
-    summary_text = f"""
-    WITHIN-GROUP BOOTSTRAP ANALYSIS{correction_info}
-    
-    Group: {group_name}
-    Variable: {variable_name}
-    Speed Conditions: {', '.join(speeds)}
-    Complete Subjects: {bootstrap_result['n_complete_subjects']}
-    Bootstrap Iterations per Size: {bootstrap_result['n_bootstrap']}
-    
-    FINAL RESULTS (90% sample):
-    • P-value: {bootstrap_result['p_values'][-1]:.4f}
-    • Significant: {'Yes' if bootstrap_result['p_values'][-1] < 0.05 else 'No'}
-    
-    ORIGINAL MEANS:
-    """
-    
-    for speed in speeds:
-        summary_text += f"• {speed}: {bootstrap_result['original_means'][speed]:.3f}\n    "
-    
-    ax8.text(0.05, 0.95, summary_text, transform=ax8.transAxes, fontsize=9,
-             verticalalignment='top', fontfamily='monospace',
-             bbox=dict(boxstyle='round,pad=0.5', facecolor='lightblue', alpha=0.8))
-    
-    plt.tight_layout()
-    
-    # Ensure directory exists and save
-    os.makedirs(os.path.dirname(save_path), exist_ok=True)
-    plt.savefig(save_path, dpi=300, bbox_inches='tight')
-    plt.close()
-
-def perform_iterative_bootstrap_comparison(group_data, group_labels, n_bootstrap=1000, alpha=0.05):
-    """
-    Perform iterative bootstrapping comparison between groups from 10% to 90% sample sizes.
-    
-    Parameters:
-    -----------
-    group_data : list of arrays
-        Data for each group
-    group_labels : list of str
-        Labels for each group
-    n_bootstrap : int
-        Number of bootstrap iterations per sample size
-    alpha : float
-        Significance level
-    
-    Returns:
-    --------
-    dict : Bootstrap results across all sample sizes
-    """
-    
-    if len(group_data) != 2:
-        return None  # Currently only supports two-group comparisons
-    
-    group1_data = np.array(group_data[0])
-    group2_data = np.array(group_data[1])
-    
-    # Original difference in means
-    original_diff = np.mean(group1_data) - np.mean(group2_data)
-    
-    # Sample size fractions to test (10% to 90%)
-    sample_fractions = np.arange(0.1, 1.0, 0.1)
-    
-    results = {
-        'original_difference': original_diff,
-        'sample_fractions': sample_fractions,
-        'bootstrap_means': [],
-        'bootstrap_stds': [],
-        'bootstrap_diffs_all': [],
-        'p_values': [],
-        'ci_lowers': [],
-        'ci_uppers': [],
-        'correlations_with_original': [],
-        'group_labels': group_labels,
-        'group1_original_size': len(group1_data),
-        'group2_original_size': len(group2_data),
-        'n_bootstrap': n_bootstrap
-    }
-    
-    for i, fraction in enumerate(sample_fractions):
-        print(f"    Bootstrapping at {int(fraction*100)}% sample size ({group_data[0].name}))...")
-        bootstrap_diffs = []
-        
-        for i in range(n_bootstrap):
-            # Sample with replacement
-            n1_sample = max(1, int(len(group1_data) * fraction))
-            n2_sample = max(1, int(len(group2_data) * fraction))
-            
-            bootstrap_sample1 = np.random.choice(group1_data, size=n1_sample, replace=True)
-            bootstrap_sample2 = np.random.choice(group2_data, size=n2_sample, replace=True)
-            
-            bootstrap_diff = np.mean(bootstrap_sample1) - np.mean(bootstrap_sample2)
-            bootstrap_diffs.append(bootstrap_diff)
-        
-        bootstrap_diffs = np.array(bootstrap_diffs)
-        
-        # Calculate statistics for this sample size
-        bootstrap_mean = np.mean(bootstrap_diffs)
-        bootstrap_std = np.std(bootstrap_diffs)
-        
-        # Calculate confidence intervals
-        ci_lower = np.percentile(bootstrap_diffs, (alpha/2) * 100)
-        ci_upper = np.percentile(bootstrap_diffs, (1 - alpha/2) * 100)
-        
-        # P-value: proportion of bootstrap samples where difference is as extreme as observed
-        if original_diff >= 0:
-            p_value = 2 * np.mean(bootstrap_diffs <= -abs(original_diff))
-        else:
-            p_value = 2 * np.mean(bootstrap_diffs >= abs(original_diff))
-        p_value = min(p_value, 1.0)
-        
-
-        # Correlation with original difference (stability measure)
-        if len(bootstrap_diffs) > 1 and np.std(bootstrap_diffs) > 1e-10:
-            correlation = np.corrcoef([original_diff] * len(bootstrap_diffs), bootstrap_diffs)[0, 1]
-            if np.isnan(correlation):
-                correlation = 0
-        else:
-            correlation = 0
-
-        # Store results
-        results['bootstrap_means'].append(bootstrap_mean)
-        results['bootstrap_stds'].append(bootstrap_std)
-        results['bootstrap_diffs_all'].append(bootstrap_diffs)
-        results['p_values'].append(p_value)
-        results['ci_lowers'].append(ci_lower)
-        results['ci_uppers'].append(ci_upper)
-        results['correlations_with_original'].append(correlation)
-    
-    return results
-
-def create_comprehensive_bootstrap_plot(bootstrap_result, variable_name, save_path, correction_method=''):
-    """
-    Create comprehensive bootstrap analysis plots.
-    
-    Parameters:
-    -----------
-    bootstrap_result : dict
-        Result from perform_iterative_bootstrap_comparison
-    variable_name : str
-        Name of the variable being tested
-    save_path : str
-        Path to save the plot
-    """
-    
-    fig = plt.figure(figsize=(20, 15))
-    
-    sample_fractions = bootstrap_result['sample_fractions']
-    sample_sizes_pct = sample_fractions * 100
-    original_diff = bootstrap_result['original_difference']
-    
-    # Plot 1: Bootstrap Mean Stability vs Sample Size (similar to your fig 2)
-    ax1 = plt.subplot(3, 3, 1)
-    bootstrap_means = np.array(bootstrap_result['bootstrap_means'])
-    bootstrap_stds = np.array(bootstrap_result['bootstrap_stds'])
-    
-    ax1.plot(sample_sizes_pct, bootstrap_means, 'bo-', linewidth=2, markersize=6, label='Bootstrap Mean')
-    ax1.fill_between(sample_sizes_pct, 
-                     bootstrap_means - bootstrap_stds, 
-                     bootstrap_means + bootstrap_stds, 
-                     alpha=0.2, color='blue', label='±1 SD')
-    ax1.axhline(y=original_diff, color='red', linestyle='--', linewidth=2, label=f'Observed: {original_diff:.3f}')
-    ax1.set_xlabel('Sample Size (%)')
-    ax1.set_ylabel('Bootstrap Mean Difference')
-    ax1.set_title('Bootstrap Mean Stability vs Sample Size')
-    ax1.legend()
-    ax1.grid(True, alpha=0.3)
-    
-    # Plot 2: P-value Stability vs Sample Size
-    ax2 = plt.subplot(3, 3, 2)
-    ax2.plot(sample_sizes_pct, bootstrap_result['p_values'], 'go-', linewidth=2, markersize=6)
-    ax2.axhline(y=0.05, color='red', linestyle='--', alpha=0.7, label='α = 0.05')
-    ax2.set_xlabel('Sample Size (%)')
-    ax2.set_ylabel('P-value')
-    ax2.set_title('P-value Stability vs Sample Size')
-    ax2.legend()
-    ax2.grid(True, alpha=0.3)
-    ax2.set_ylim(0, min(1.0, max(bootstrap_result['p_values']) * 1.1))
-    
-    # Plot 3: Confidence Interval Width vs Sample Size
-    ax3 = plt.subplot(3, 3, 3)
-    ci_widths = np.array(bootstrap_result['ci_uppers']) - np.array(bootstrap_result['ci_lowers'])
-    ax3.plot(sample_sizes_pct, ci_widths, 'mo-', linewidth=2, markersize=6)
-    ax3.set_xlabel('Sample Size (%)')
-    ax3.set_ylabel('CI Width (95%)')
-    ax3.set_title('Confidence Interval Width vs Sample Size')
-    ax3.grid(True, alpha=0.3)
-    if len(set(ci_widths)) > 1:  # Only set ylim if there's variation
-        ax3.set_ylim(min(ci_widths) * 0.9, max(ci_widths) * 1.1)
-    
-    # Plots 4-6: Distribution plots for 10%, 50%, and 90% (similar to your fig 3)
-    sample_indices = [0, 4, 8]  # 10%, 50%, 90%
-    sample_labels = ['10%', '50%', '90%']
-    colors = ['lightcoral', 'lightblue', 'lightgreen']
-    
-    for i, (idx, label, color) in enumerate(zip(sample_indices, sample_labels, colors)):
-        ax = plt.subplot(3, 3, 4 + i)
-        bootstrap_diffs = bootstrap_result['bootstrap_diffs_all'][idx]
-        
-        ax.hist(bootstrap_diffs, bins=50, alpha=0.7, density=True, color=color, edgecolor='black')
-        ax.axvline(original_diff, color='red', linestyle='--', linewidth=2, 
-                  label=f'Observed: {original_diff:.3f}')
-        ax.axvline(bootstrap_result['bootstrap_means'][idx], color='blue', linestyle='-', linewidth=2,
-                  label=f'Bootstrap Mean: {bootstrap_result["bootstrap_means"][idx]:.3f}')
-        ax.axvline(bootstrap_result['ci_lowers'][idx], color='orange', linestyle=':', alpha=0.8)
-        ax.axvline(bootstrap_result['ci_uppers'][idx], color='orange', linestyle=':', alpha=0.8,
-                  label=f'95% CI: [{bootstrap_result["ci_lowers"][idx]:.3f}, {bootstrap_result["ci_uppers"][idx]:.3f}]')
-        
-        ax.set_xlabel('Difference in Means')
-        ax.set_ylabel('Density')
-        ax.set_title(f'Bootstrap Distribution ({label} sample size)\nn={int(sample_fractions[idx] * bootstrap_result["group1_original_size"])}, {int(sample_fractions[idx] * bootstrap_result["group2_original_size"])} | p={bootstrap_result["p_values"][idx]:.4f}')
-        ax.legend(fontsize=8)
-        ax.grid(True, alpha=0.3)
-    
-    # Plot 7: Standard Deviation vs Sample Size
-    ax7 = plt.subplot(3, 3, 7)
-    ax7.plot(sample_sizes_pct, bootstrap_result['bootstrap_stds'], 'co-', linewidth=2, markersize=6)
-    ax7.set_xlabel('Sample Size (%)')
-    ax7.set_ylabel('Bootstrap Standard Deviation')
-    ax7.set_title('Bootstrap Variability vs Sample Size')
-    ax7.grid(True, alpha=0.3)
-    
-    # Plot 8: Correlation Stability (measure of how consistent results are)
-    ax8 = plt.subplot(3, 3, 8)
-    correlations = [abs(corr) if not np.isnan(corr) else 0 for corr in bootstrap_result['correlations_with_original']]
-    ax8.plot(sample_sizes_pct, correlations, 'ro-', linewidth=2, markersize=6)
-    ax8.set_xlabel('Sample Size (%)')
-    ax8.set_ylabel('Absolute Correlation with Full Sample')
-    ax8.set_title('Result Consistency vs Sample Size')
-    ax8.grid(True, alpha=0.3)
-    ax8.set_ylim(0, 1)
-    
-    # Plot 9: Summary statistics table
-    ax9 = plt.subplot(3, 3, 9)
-    ax9.axis('off')
-    
-    # Create summary table    
-    
-    correction_info = f" ({correction_method.upper()} corrected)" if correction_method else ""
-    summary_text = f"""
-    BOOTSTRAP ANALYSIS SUMMARY{correction_info}
-        
-    Variable: {variable_name}
-
-
-    Groups: {' vs '.join(bootstrap_result['group_labels'])}
-    Original Sample Sizes: n₁={bootstrap_result['group1_original_size']}, n₂={bootstrap_result['group2_original_size']}
-    Bootstrap Iterations per Size: {bootstrap_result['n_bootstrap']}
-    
-    OBSERVED DIFFERENCE: {original_diff:.4f}
-    
-    STABILITY ANALYSIS:
-    • Most stable at 90% sample size
-    • Bootstrap Mean (90%): {bootstrap_result['bootstrap_means'][-1]:.4f}
-    • Bootstrap Std (90%): {bootstrap_result['bootstrap_stds'][-1]:.4f}
-    • P-value (90%): {bootstrap_result['p_values'][-1]:.4f}
-    • CI Width (90%): {ci_widths[-1]:.4f}
-    
-    MINIMUM STABLE SAMPLE SIZE:
-    """
-    
-    # Find minimum stable sample size (where p-value stabilizes)
-    p_vals = np.array(bootstrap_result['p_values'])
-    final_p = p_vals[-1]
-    stable_threshold = 0.1 * final_p  # 10% variation threshold
-    
-    for i, p_val in enumerate(p_vals):
-        if abs(p_val - final_p) <= stable_threshold:
-            min_stable_pct = int(sample_sizes_pct[i])
-            summary_text += f"~{min_stable_pct}% (p-value stabilized)"
-            break
-    else:
-        summary_text += "Not achieved in tested range"
-    
-    ax9.text(0.05, 0.95, summary_text, transform=ax9.transAxes, fontsize=10,
-             verticalalignment='top', fontfamily='monospace',
-             bbox=dict(boxstyle='round,pad=0.5', facecolor='lightgray', alpha=0.8))
-    
-    plt.tight_layout()
-    
-    # Ensure directory exists and save
-    os.makedirs(os.path.dirname(save_path), exist_ok=True)
-    plt.savefig(save_path, dpi=300, bbox_inches='tight')
-    plt.close()
-
-#used
-def perform_between_group_comparison_with_iterative_bootstrap(group_data, group_labels, alpha, n_bootstrap=1000, variable_name=""):
-    """
-    Enhanced version that performs iterative bootstrap analysis.
-    
-    Parameters:
-    -----------
-    group_data : list of arrays
-        Data for each group
-    group_labels : list of str
-        Labels for each group  
-    alpha : float
-        Significance level
-    n_bootstrap : int
-        Number of bootstrap iterations per sample size
-    variable_name : str
-        Name of the variable (for plot saving)
-    
-    Returns:
-    --------
-    dict : Test results including iterative bootstrap results
-    """
-    
-    # First perform the original statistical test
-    original_result = perform_between_group_comparison(group_data, group_labels, alpha)
-    
-    # Then perform iterative bootstrap comparison
-    bootstrap_result = perform_iterative_bootstrap_comparison(group_data, group_labels, n_bootstrap, alpha)
-    
-    if bootstrap_result is not None:
-        # Create and save comprehensive bootstrap plot
-        safe_variable_name = variable_name.replace('/', '_').replace('\\', '_').replace(':', '_').replace('*', '_').replace('?', '_').replace('"', '_').replace('<', '_').replace('>', '_').replace('|', '_')
-        plot_filename = f"iterative_bootstrap_{safe_variable_name}_{'_vs_'.join(group_labels)}.png"
-        plot_path = os.path.join("C:\\Users\\Karolina\\Desktop\\pykinectome\\results\\centrality\\bootstrapping", plot_filename)
-        
-        create_comprehensive_bootstrap_plot(bootstrap_result, variable_name, plot_path, "")
-        
-        # Use 90% bootstrap results as the main bootstrap statistics
-        final_idx = -1  # 90% sample size
-        
-        # Combine original and bootstrap results
-        if original_result:
-            original_result['iterative_bootstrap'] = bootstrap_result
-            original_result['bootstrap_p_value'] = bootstrap_result['p_values'][final_idx]
-            original_result['bootstrap_significant'] = bootstrap_result['p_values'][final_idx] < alpha
-            original_result['bootstrap_ci'] = (bootstrap_result['ci_lowers'][final_idx], bootstrap_result['ci_uppers'][final_idx])
-            original_result['bootstrap_mean'] = bootstrap_result['bootstrap_means'][final_idx]
-            original_result['bootstrap_std'] = bootstrap_result['bootstrap_stds'][final_idx]
-        else:
-            # If original test failed, return bootstrap results as main results
-            original_result = {
-                'test_name': 'Iterative Bootstrap test',
-                'test_statistic': bootstrap_result['original_difference'],
-                'p_value': bootstrap_result['p_values'][final_idx],
-                'groups': group_labels,
-                'n_groups': len(group_labels),
-                'group_sizes': [bootstrap_result['group1_original_size'], bootstrap_result['group2_original_size']],
-                'iterative_bootstrap': bootstrap_result,
-                'bootstrap_p_value': bootstrap_result['p_values'][final_idx],
-                'bootstrap_significant': bootstrap_result['p_values'][final_idx] < alpha,
-                'bootstrap_ci': (bootstrap_result['ci_lowers'][final_idx], bootstrap_result['ci_uppers'][final_idx]),
-                'bootstrap_mean': bootstrap_result['bootstrap_means'][final_idx],
-                'bootstrap_std': bootstrap_result['bootstrap_stds'][final_idx]
-            }
-    
-    return original_result
-

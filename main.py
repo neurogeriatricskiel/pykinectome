@@ -1,195 +1,174 @@
 """
-main.py — Entry point for the pykinectome analysis pipeline.
-=============================================================
+main.py — Run the pykinectome pipeline.
+========================================
 
-All parameters are set in ``config.py``.  Edit that file first, then run:
+All settings, including which steps run, are in ``config.py``:
 
     python main.py
 
-Pipeline steps (uncomment the ones you want to run)
------------------------------------------------------
-1. calculate_all_kinectomes   — builds and saves kinectome matrices per subject
-2. compare_between_groups     — kinectome characteristics + permutation tests
-3. time_lag_main              — time-lag analysis between groups
-4. patterns_main              — dominant coordination pattern analysis
-5. modularity_main            — community detection + allegiance matrices
-6. centrality_main            — weighted degree centrality per community
+Steps
+-----
+1   Kinectomes: one correlation matrix per gait-cycle window and participant
+1b  Example kinectome: graph and heatmap of one participant's kinectome
+    Demographics: group characteristics per task
+2   Kinectome characteristics: average and std kinectomes, permutation test,
+    stability across sample sizes
+3   Coordination patterns: reference patterns and group comparison
+3b  Paired task comparison of the patterns
+4   Modularity: communities, allegiance, intra-community strength
+5   Centrality: weighted degree centrality per body segment
+6a  TDA: persistent homology and group comparison
+6b  TDA fingerprinting: group classification and individual identification
 
-Steps 2-6 all read the kinectomes saved by step 1, so step 1 only needs to
-be run once.  After that you can run any combination of steps 2-6 independently.
+Step 1 only needs to run once per kinectome type; all other steps read the
+saved kinectomes and can run in any combination.
 """
 
-from src import (
-    kinectome,
-    kinectome_characteristics,
-    time_lag,
-    patterns,
-    modularity,
-    centrality,
-    std_analysis,
-    windowed_analysis,
-    tda_kinectome,
-)
-
-from src.data_utils.demographics_statistics import compare_group_demographics
-
 from config import (
-    RAW_DATA_PATH,
     BASE_PATH,
-    RESULT_BASE_PATH,
+    CLUSTERING_METHOD,
+    COMMUNITY_THRESHOLD,
+    CONSENSUS_COMMUNITIES,
+    CORRELATION,
+    DIAGNOSIS,
+    EXCLUDE_MARKERS_BY_TASK,
     FS,
-    TRACKING_SYSTEMS,
-    TASK_NAMES,
-    RUN,
+    FULL,
+    KINECTOME_SAVE_PATH,
     KINEMATICS,
     MARKER_LIST,
     MARKER_LIST_AFFECT,
-    DIAGNOSIS,
+    PATTERN_TASK_TEMPLATE,
     PD_ON,
-    FULL,
-    CORRELATION,
-    COMMUNITY_THRESHOLD,
-    CLUSTERING_METHOD,
-    CONSENSUS_COMMUNITIES,
-    PATTERN_REFERENCE_GROUP,
-    PATTERN_TASK,
-    PATTERN_DIRECTION,
-    PATTERN_MIN_LENGTH,
-    PATTERN_MAX_LENGTH,
-    CENTRALITY_MATRIX_MODE,
-    STD_MATRIX_KEY,
-    WINDOW_TARGET_COUNT,
-    WINDOW_MIN_CYCLES,
-    WINDOW_OVERLAP,
+    PLOT_CYCLE,
+    PLOT_EDGE_THRESHOLD,
+    PLOT_SUB_ID,
+    PLOT_TASK,
+    RAW_DATA_PATH,
+    RESULT_BASE_PATH,
+    RUN,
+    RUN_CENTRALITY,
+    RUN_DEMOGRAPHICS,
+    RUN_EXAMPLE_KINECTOME,
+    RUN_KINECTOME_CHARACTERISTICS,
+    RUN_KINECTOMES,
+    RUN_MODULARITY,
+    RUN_PATTERN_TASK_COMPARISON,
+    RUN_PATTERNS,
+    RUN_TDA,
+    RUN_TDA_FINGERPRINT,
+    TASK_COMPARE_A,
+    TASK_COMPARE_B,
+    TASK_COMPARE_N_PERMUTATIONS,
+    TASK_COMPARE_SEED,
+    TASK_NAMES,
+    TRACKING_SYSTEMS,
 )
+from src import (
+    centrality,
+    kinectome,
+    kinectome_characteristics,
+    modularity,
+    patterns,
+    tda_kinectome,
+)
+from src.data_utils import plotting
+from src.data_utils.demographics_statistics import compare_group_demographics
+
+
+def _header(title):
+    print("\n" + "=" * 78)
+    print(title)
+    print("=" * 78)
 
 
 def main() -> None:
 
-    # -------------------------------------------------------------------------
-    # Step 1 — Build and save kinectomes
-    # Run this once. Kinectomes are saved as .npy files under
-    # BASE_PATH/derived_data/sub-<id>/kinectomes/
-    # -------------------------------------------------------------------------
-    # kinectome.calculate_all_kinectomes(
-    #     DIAGNOSIS, KINEMATICS, TASK_NAMES, TRACKING_SYSTEMS, RUN, PD_ON,
-    #     RAW_DATA_PATH, FS, BASE_PATH, MARKER_LIST, RESULT_BASE_PATH,
-    #     FULL, CORRELATION,
-    # )
+    # ── Step 1: kinectomes ───────────────────────────────────────────────────
+    if RUN_KINECTOMES:
+        _header("Step 1 — Kinectomes")
+        kinectome.calculate_all_kinectomes(
+            DIAGNOSIS, KINEMATICS, TASK_NAMES, TRACKING_SYSTEMS, RUN, PD_ON,
+            RAW_DATA_PATH, FS, BASE_PATH, MARKER_LIST, FULL, CORRELATION,
+        )
 
+    # ── Step 1b: example kinectome ───────────────────────────────────────────
+    if RUN_EXAMPLE_KINECTOME:
+        _header("Step 1b — Example kinectome")
+        plotting.plot_example_kinectome(
+            PLOT_SUB_ID, PLOT_TASK, PLOT_CYCLE, KINECTOME_SAVE_PATH,
+            TRACKING_SYSTEMS[0], RUN, PD_ON, KINEMATICS[0], MARKER_LIST_AFFECT,
+            FULL, CORRELATION, RESULT_BASE_PATH,
+            exclude_markers=EXCLUDE_MARKERS_BY_TASK.get(PLOT_TASK, []),
+            edge_threshold=PLOT_EDGE_THRESHOLD,
+        )
 
-    # -------------------------------------------------------------------------
-    # Step 2 — Kinectome characteristics
-    # Computes mean and standard deviation matrices per group, then uses
-    # permutation testing (Spearman's rho) and bootstrapping to test whether
-    # matrices differ between groups.
-    # -------------------------------------------------------------------------
+    # ── Demographics ─────────────────────────────────────────────────────────
+    if RUN_DEMOGRAPHICS:
+        _header("Demographics")
+        compare_group_demographics(DIAGNOSIS, TASK_NAMES, RESULT_BASE_PATH)
 
-    # compare_group_demographics(DIAGNOSIS, TASK_NAMES, RESULT_BASE_PATH)
+    # ── Step 2: kinectome characteristics ────────────────────────────────────
+    if RUN_KINECTOME_CHARACTERISTICS:
+        _header("Step 2 — Kinectome characteristics")
+        kinectome_characteristics.compare_between_groups(
+            DIAGNOSIS, KINEMATICS, TASK_NAMES, TRACKING_SYSTEMS, RUN, PD_ON,
+            BASE_PATH, MARKER_LIST_AFFECT, RESULT_BASE_PATH, FULL, CORRELATION,
+        )
 
-    # kinectome_characteristics.compare_between_groups(
-    #     DIAGNOSIS, KINEMATICS, TASK_NAMES, TRACKING_SYSTEMS, RUN, PD_ON,
-    #     BASE_PATH, MARKER_LIST_AFFECT, RESULT_BASE_PATH, FULL, CORRELATION,
-    # )
+    # ── Step 3: coordination patterns ────────────────────────────────────────
+    if RUN_PATTERNS:
+        _header("Step 3 — Coordination patterns")
+        patterns.patterns_main(
+            MARKER_LIST_AFFECT, DIAGNOSIS, KINEMATICS, TASK_NAMES, TRACKING_SYSTEMS,
+            RUN, PD_ON, BASE_PATH, RESULT_BASE_PATH, FULL, CORRELATION,
+        )
 
-    # print()
+    # ── Step 3b: paired task comparison of the patterns ──────────────────────
+    if RUN_PATTERN_TASK_COMPARISON:
+        _header(f"Step 3b — Patterns: {TASK_COMPARE_A} vs {TASK_COMPARE_B}")
+        patterns.compare_patterns_between_tasks(
+            MARKER_LIST_AFFECT, DIAGNOSIS, KINEMATICS, TASK_NAMES, TRACKING_SYSTEMS,
+            RUN, PD_ON, BASE_PATH, RESULT_BASE_PATH, FULL, CORRELATION,
+            task_a=TASK_COMPARE_A, task_b=TASK_COMPARE_B,
+            template_task=PATTERN_TASK_TEMPLATE,
+            n_permutations=TASK_COMPARE_N_PERMUTATIONS, random_seed=TASK_COMPARE_SEED,
+        )
 
-    # -------------------------------------------------------------------------
-    # Step 3 — Time-lag analysis (optional)
-    # Tests whether one body segment systematically leads or lags another
-    # across the two groups.
-    # -------------------------------------------------------------------------
-    # time_lag.time_lag_main(
-    #     DIAGNOSIS, KINEMATICS, TASK_NAMES, TRACKING_SYSTEMS, RUN, PD_ON,
-    #     BASE_PATH, MARKER_LIST_AFFECT, RESULT_BASE_PATH, FULL,
-    # )
+    # ── Step 4: modularity ───────────────────────────────────────────────────
+    if RUN_MODULARITY:
+        _header("Step 4 — Modularity")
+        modularity.modularity_main(
+            DIAGNOSIS, KINEMATICS, TASK_NAMES, TRACKING_SYSTEMS, RUN, PD_ON,
+            BASE_PATH, MARKER_LIST_AFFECT, RESULT_BASE_PATH, FULL, CORRELATION,
+            COMMUNITY_THRESHOLD, CLUSTERING_METHOD, CONSENSUS_COMMUNITIES,
+        )
 
-    # -------------------------------------------------------------------------
-    # Step 4 — Dominant coordination patterns (optional)
-    # Identifies the most consistent inter-segment coordination patterns
-    # and compares their strength between groups.
-    # Configure PATTERN_REFERENCE_GROUP, PATTERN_TASK, PATTERN_DIRECTION,
-    # PATTERN_MIN_LENGTH, PATTERN_MAX_LENGTH in config.py.
-    # The output pickle filename is generated automatically — no manual naming needed.
-    # -------------------------------------------------------------------------
-    # patterns.patterns_main(
-    #     MARKER_LIST_AFFECT, DIAGNOSIS, KINEMATICS, TASK_NAMES, TRACKING_SYSTEMS,
-    #     RUN, PD_ON, BASE_PATH, RESULT_BASE_PATH, FULL, CORRELATION,
-    # )
+    # ── Step 5: centrality ───────────────────────────────────────────────────
+    if RUN_CENTRALITY:
+        _header("Step 5 — Centrality")
+        centrality.centrality_main(
+            DIAGNOSIS, KINEMATICS, TASK_NAMES, TRACKING_SYSTEMS, RUN, PD_ON,
+            BASE_PATH, MARKER_LIST_AFFECT, RESULT_BASE_PATH, FULL,
+            CORRELATION, CONSENSUS_COMMUNITIES,
+        )
 
-    # print()
+    # ── Step 6a: TDA — persistent homology and group comparison ──────────────
+    if RUN_TDA:
+        _header("Step 6a — TDA: persistent homology")
+        tda_kinectome.tda_main(
+            DIAGNOSIS, KINEMATICS, TASK_NAMES, TRACKING_SYSTEMS, RUN, PD_ON,
+            BASE_PATH, MARKER_LIST_AFFECT, RESULT_BASE_PATH, FULL, CORRELATION,
+        )
 
-    # -------------------------------------------------------------------------
-    # Step 5 — Modularity analysis (optional)
-    # Detects functional communities via Louvain clustering on allegiance
-    # matrices and compares community structure between groups.
-    # -------------------------------------------------------------------------
-    # modularity.modularity_main(
-    #     DIAGNOSIS, KINEMATICS, TASK_NAMES, TRACKING_SYSTEMS, RUN, PD_ON,
-    #     BASE_PATH, MARKER_LIST_AFFECT, RESULT_BASE_PATH, FULL, CORRELATION,
-    #     COMMUNITY_THRESHOLD, CLUSTERING_METHOD, CONSENSUS_COMMUNITIES,
-    # )
+    # ── Step 6b: TDA — fingerprinting ────────────────────────────────────────
+    if RUN_TDA_FINGERPRINT:
+        _header("Ste p 6b — TDA: fingerprinting")
+        tda_kinectome.tda_fingerprint_main(
+            DIAGNOSIS, KINEMATICS, TASK_NAMES, TRACKING_SYSTEMS, RUN, PD_ON,
+            BASE_PATH, MARKER_LIST_AFFECT, RESULT_BASE_PATH, FULL, CORRELATION,
+        )
 
-
-
-    # -------------------------------------------------------------------------
-    # Step 6 — Centrality analysis (optional)
-    # Computes weighted degree centrality per body segment and per community,
-    # and tests for group differences.
-    # -------------------------------------------------------------------------
-    # centrality.centrality_main(
-    #         DIAGNOSIS, KINEMATICS, TASK_NAMES, TRACKING_SYSTEMS, RUN, PD_ON,
-    #         BASE_PATH, MARKER_LIST_AFFECT, RESULT_BASE_PATH, FULL,
-    #         CORRELATION, CONSENSUS_COMMUNITIES,
-    #         matrix_mode=CENTRALITY_MATRIX_MODE,
-    #     )
-
-    # print()
-
-    # -------------------------------------------------------------------------
-    # Step 7 — Stride-to-stride variability analysis (optional)
-    # Compares the std kinectome (variability across gait cycles) between
-    # groups using magnitude-based tests the whole-matrix similarity test in
-    # Step 2 cannot detect: global variability, regional (block) variability,
-    # and edge-wise variability with FDR correction and effect sizes.
-    # Set STD_MATRIX_KEY in config.py ('std' or 'reconfig').
-    # -------------------------------------------------------------------------
-    # std_analysis.std_analysis_main(
-    #     DIAGNOSIS, KINEMATICS, TASK_NAMES, TRACKING_SYSTEMS, RUN, PD_ON,
-    #     BASE_PATH, MARKER_LIST_AFFECT, RESULT_BASE_PATH, FULL, CORRELATION,
-    #     matrix_key=STD_MATRIX_KEY,
-    # )
-
-    # print()
-
-    # -------------------------------------------------------------------------
-    # Step 8 — Time-resolved (windowed) kinectome analysis (optional)
-    # Keeps the temporal axis instead of averaging the whole trial: slides a
-    # window of consecutive gait cycles, builds a trajectory of matrices, and
-    # compares reconfiguration rate, temporal fluctuation, and trial drift
-    # between groups. Window size auto-adapts per subject (see config).
-    # -------------------------------------------------------------------------
-    # windowed_analysis.windowed_analysis_main(
-    #     DIAGNOSIS, KINEMATICS, TASK_NAMES, TRACKING_SYSTEMS, RUN, PD_ON,
-    #     BASE_PATH, MARKER_LIST_AFFECT, RESULT_BASE_PATH, FULL, CORRELATION,
-    #     target_windows=WINDOW_TARGET_COUNT, min_window=WINDOW_MIN_CYCLES,
-    #     overlap=WINDOW_OVERLAP,
-    # )
-
-    # print()
-
-    # -------------------------------------------------------------------------
-    # Step 9 — Topological data analysis (optional)
-    # Persistent homology (Betti curves + persistence diagrams) of the
-    # kinectome graphs. Runs at cycle and/or subject level (config TDA_LEVELS).
-    # Requires: pip install giotto-tda
-    # -------------------------------------------------------------------------
-    # tda_kinectome.tda_main(
-    #     DIAGNOSIS, KINEMATICS, TASK_NAMES, TRACKING_SYSTEMS, RUN, PD_ON,
-    #     BASE_PATH, MARKER_LIST_AFFECT, RESULT_BASE_PATH, FULL, CORRELATION,
-    # )
-
-    print()
 
 if __name__ == "__main__":
     main()
