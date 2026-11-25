@@ -82,7 +82,29 @@ def _header(title):
     print("=" * 78)
 
 
+def _check_task_settings():
+    """Stop before any computation if an enabled step names a task that is not
+    in TASK_NAMES (every analysis uses only the tasks in TASK_NAMES)."""
+    problems = []
+    if RUN_EXAMPLE_KINECTOME and PLOT_TASK not in TASK_NAMES:
+        problems.append(f"PLOT_TASK = '{PLOT_TASK}' (Step 1b)")
+    if RUN_PATTERN_TASK_COMPARISON:
+        for name, task in (("TASK_COMPARE_A", TASK_COMPARE_A),
+                           ("TASK_COMPARE_B", TASK_COMPARE_B),
+                           ("PATTERN_TASK_TEMPLATE", PATTERN_TASK_TEMPLATE)):
+            if task is not None and task not in TASK_NAMES:
+                problems.append(f"{name} = '{task}' (Step 3b)")
+    if problems:
+        raise ValueError(
+            f"These settings name tasks that are not in TASK_NAMES {TASK_NAMES}:\n  "
+            + "\n  ".join(problems)
+            + "\nAdd the task to TASK_NAMES, pick another task, or switch the step off."
+        )
+
+
 def main() -> None:
+
+    _check_task_settings()
 
     # ── Step 1: kinectomes ───────────────────────────────────────────────────
     if RUN_KINECTOMES:

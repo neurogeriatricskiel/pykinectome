@@ -74,9 +74,9 @@ _RESULT_ROOT = Path("results")
 # long as the relevant settings are unchanged.
 
 RUN_KINECTOMES = False                  # Step 1:  compute and save kinectomes
-RUN_EXAMPLE_KINECTOME = True            # Step 1b: plot one example kinectome (section 7)
-RUN_DEMOGRAPHICS = True                 # group demographics table per task
-RUN_KINECTOME_CHARACTERISTICS = True    # Step 2:  average/std kinectomes, permutation test, sample size
+RUN_EXAMPLE_KINECTOME = False            # Step 1b: plot one example kinectome (section 7)
+RUN_DEMOGRAPHICS = False                 # group demographics table per task
+RUN_KINECTOME_CHARACTERISTICS = False    # Step 2:  average/std kinectomes, permutation test, sample size
 RUN_PATTERNS = True                     # Step 3:  coordination patterns, group comparison
 RUN_PATTERN_TASK_COMPARISON = False     # Step 3b: patterns, TASK_COMPARE_A vs TASK_COMPARE_B (paired)
 RUN_MODULARITY = True                   # Step 4:  communities, allegiance, intra-community strength
@@ -95,7 +95,8 @@ FS = 200
 # Tracking system(s), as in the file names (tracksys-<name>)
 TRACKING_SYSTEMS = ["omc"]
 
-# Tasks to analyse, as in the file names (task-<name>)
+# Tasks to analyse, as in the file names (task-<name>). EVERY step uses only
+# these tasks; comment a task out to leave it out of all analyses.
 TASK_NAMES = [
     "walkPreferred",
     "walkStroop",
@@ -141,7 +142,7 @@ PD_ON = ["pp065", "pp032"]
 # True  -> age-match once on the participants who have ALL tasks in TASK_NAMES
 #          and use that roster for every task (needed for task comparisons).
 # False -> age-match every task separately (more participants per task).
-MATCH_SUBJECTS_ACROSS_TASKS = True
+MATCH_SUBJECTS_ACROSS_TASKS = False
 
 
 # =============================================================================
@@ -282,21 +283,21 @@ N_SUBSAMPLES = 5000
 # neighbour with the highest edge weight ("max_weight"), the 2nd / 3rd highest
 # ("max_weight_2nd" / "max_weight_3rd") or the lowest ("min_weight").
 # One type, or a list to run several (separate output files per type).
-PATTERN_TYPE = ["max_weight", "max_weight_2nd", "max_weight_3rd", "min_weight"]
+PATTERN_TYPE = ["max_weight"]
 
 # Group whose most common (modal) pattern is the reference: "Control" or the
 # clinical group name (e.g. "Parkinson").
-PATTERN_REFERENCE_GROUP = "Parkinson"
+PATTERN_REFERENCE_GROUP = "Control"
 
-# Task of the pattern analysis (one of TASK_NAMES)
-PATTERN_TASK = "walkPreferred"
+# Every task in TASK_NAMES is analysed separately (own reference patterns and
+# output files).
 
 # Kinectome the patterns are built on: "avg" or "std"
 PATTERN_MATRIX_TYPE = "avg"
 
 # Pattern lengths (number of body segments in the path)
 PATTERN_MIN_LENGTH = 2
-PATTERN_MAX_LENGTH = 4
+PATTERN_MAX_LENGTH = 8
 
 # Multiple-comparison correction(s); family = all start nodes of one length
 # and direction. Every method gets its own columns in the summary CSV, and the
@@ -309,11 +310,12 @@ PATTERN_CORRECTION_METHODS = ["bonferroni", "holm", "fdr_bh"]
 # Agreement = share of the reference group whose own pattern equals the
 # reference pattern. The longest length (from the shortest up) whose mean
 # agreement stays >= this value is reported as the suggested maximum length.
-PATTERN_AGREEMENT_THRESHOLD = 0.5
+PATTERN_AGREEMENT_THRESHOLD = 0.4
 
 # Step 3b — paired task comparison (RUN_PATTERN_TASK_COMPARISON): pattern
 # strength in TASK_COMPARE_A minus TASK_COMPARE_B, within participants, for the
-# reference patterns of PATTERN_TASK_TEMPLATE (one of the two). Needs
+# reference patterns of PATTERN_TASK_TEMPLATE (one of the two). All three must
+# be in TASK_NAMES (checked at start-up). Needs
 # MATCH_SUBJECTS_ACROSS_TASKS = True and the same markers in both tasks
 # (EXCLUDE_LIKE_TASK).
 TASK_COMPARE_A = "walkStroop"
@@ -382,7 +384,8 @@ CENTRALITY_WITHIN_COMMUNITY = False
 # Tasks that form a repeated-measures factor (e.g. walking speeds), each with a
 # short label (no "_"). Compared between groups per condition and across
 # conditions within each group; plots show them in this order. Every other
-# task in TASK_NAMES is compared between groups only.
+# task in TASK_NAMES is compared between groups only. Entries whose task is not
+# in TASK_NAMES are ignored, so this list can stay complete.
 CENTRALITY_CONDITION_TASKS = {"walkPreferred": "pref", "walkFast": "fast", "walkSlow": "slow"}
 
 # Multiple-comparison correction(s) within each community (statsmodels
@@ -426,7 +429,7 @@ TDA_RANDOM_SEED = 0               # seed of cross-validation, permutations and c
 
 # --- Step 6b: topological fingerprinting (RUN_TDA_FINGERPRINT) ---
 
-TDA_FP_TASKS = ['walkPreferred', 'walkFast', 'walkSlow', 'walkStroop']
+# Runs on every task in TASK_NAMES, each task separately.
 TDA_FP_PI_BINS = 12                 # persistence-image resolution
 TDA_FP_USE_SCALARS = True           # add scalar summaries (counts, persistence, entropy)
 TDA_FP_NORMALIZE_MODES = [False, True]   # raw and magnitude-normalised kinectomes

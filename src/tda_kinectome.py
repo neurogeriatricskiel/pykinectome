@@ -71,7 +71,7 @@ Cycle-level graphs are never pooled across participants.
 
 tda_fingerprint_main
 --------------------
-Per task in ``TDA_FP_TASKS`` (``tda/fingerprint/``), on raw and/or
+Per task in ``TASK_NAMES`` (``tda/fingerprint/``), on raw and/or
 magnitude-normalised kinectomes (``TDA_FP_NORMALIZE_MODES``), with
 persistence-image features (``TDA_FP_PI_BINS``, plus scalar summaries if
 ``TDA_FP_USE_SCALARS``):
@@ -1548,7 +1548,7 @@ def tda_fingerprint_main(diagnosis, kinematics_list, task_names, tracking_system
     """
     from config import (TDA_FP_IDENTIFY, TDA_FP_LOGREG_C, TDA_FP_MIN_CYCLES,
                         TDA_FP_MIN_IDENTIFY_SUBJECTS, TDA_FP_MIN_SUBJECTS,
-                        TDA_FP_NORMALIZE_MODES, TDA_FP_PI_BINS, TDA_FP_TASKS,
+                        TDA_FP_NORMALIZE_MODES, TDA_FP_PI_BINS,
                         TDA_FP_USE_SCALARS, TDA_HOMOLOGY_DIMENSIONS,
                         TDA_INFINITY_SENTINEL, TDA_RANDOM_SEED)
 
@@ -1558,7 +1558,7 @@ def tda_fingerprint_main(diagnosis, kinematics_list, task_names, tracking_system
 
     print("\n" + "=" * 70)
     print("TDA FINGERPRINTING - group classification + individual identification")
-    print(f"tasks: {list(TDA_FP_TASKS)} | dims: {hom} | PI bins: {TDA_FP_PI_BINS}")
+    print(f"tasks: {list(task_names)} | dims: {hom} | PI bins: {TDA_FP_PI_BINS}")
     print("=" * 70)
 
     # Full kinectomes: one graph per participant. Directional kinectomes: each
@@ -1571,7 +1571,7 @@ def tda_fingerprint_main(diagnosis, kinematics_list, task_names, tracking_system
 
     summary_rows, ident_rows = [], []
     for normalize in TDA_FP_NORMALIZE_MODES:
-        for task in TDA_FP_TASKS:
+        for task in task_names:
             subs_data = _fp_load_subjects(diagnosis, task, kinematics_list,
                                           tracking_systems, runs, pd_on, full,
                                           correlation_method, marker_list_affect)

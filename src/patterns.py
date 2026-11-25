@@ -41,7 +41,7 @@ Outputs (``RESULT_BASE_PATH/patterns/``)
 - ``patternlength_<...>.csv`` / ``.png``: agreement per pattern length.
 
 Settings (``config.py``): ``PATTERN_TYPE``, ``PATTERN_REFERENCE_GROUP``,
-``PATTERN_TASK``, ``PATTERN_MIN_LENGTH``, ``PATTERN_MAX_LENGTH``,
+``PATTERN_MIN_LENGTH``, ``PATTERN_MAX_LENGTH``,
 ``PATTERN_MATRIX_TYPE``, ``PATTERN_CORRECTION_METHODS``,
 ``PATTERN_AGREEMENT_THRESHOLD``.
 """
@@ -864,8 +864,8 @@ def pattern_length_agreement(summary_df, save_dir, file_stem, threshold):
 # Main entry point
 # ──────────────────────────────────────────────────────────────────────────────
 
-def _patterns_for_type(pattern_type, kinectome_cache, marker_list_affect, diagnosis,
-                       kinematics_list, task_names, tracking_systems, run, pd_on,
+def _patterns_for_type(pattern_type, pattern_task, kinectome_cache, marker_list_affect,
+                       diagnosis, kinematics_list, task_names, tracking_systems, run, pd_on,
                        base_path, result_base_path, full, correlation):
     """Run the pattern analysis for one pattern type (see :func:`patterns_main`).
 
@@ -885,6 +885,8 @@ def _patterns_for_type(pattern_type, kinectome_cache, marker_list_affect, diagno
     ----------
     pattern_type : str
         One of the keys in ``_PATTERN_TYPE_SPEC``.
+    pattern_task : str
+        Task of the analysis (one entry of ``TASK_NAMES``).
     kinectome_cache : dict
         Filled with the loaded kinectomes on first use and reused afterwards.
     marker_list_affect : list[str]
@@ -894,7 +896,7 @@ def _patterns_for_type(pattern_type, kinectome_cache, marker_list_affect, diagno
     kinematics_list : list[str]
         Kinematic types (e.g. ``['acc']``).
     task_names : list[str]
-        Tasks to load (``PATTERN_TASK`` must be one of them).
+        Tasks to load (``pattern_task`` must be one of them).
     tracking_systems : list[str]
         Tracking systems (e.g. ``['omc']``).
     run : list[str]
@@ -927,7 +929,6 @@ def _patterns_for_type(pattern_type, kinectome_cache, marker_list_affect, diagno
         PATTERN_MAX_LENGTH,
         PATTERN_MIN_LENGTH,
         PATTERN_REFERENCE_GROUP,
-        PATTERN_TASK,
     )
 
     save_dir = Path(result_base_path) / 'patterns'
@@ -949,13 +950,13 @@ def _patterns_for_type(pattern_type, kinectome_cache, marker_list_affect, diagno
 
     pickle_path = save_dir / (
         f"patterns_{pattern_type}_{PATTERN_MATRIX_TYPE}_{PATTERN_REFERENCE_GROUP}_"
-        f"{PATTERN_TASK}_{direction_token}_{correlation}.pkl"
+        f"{pattern_task}_{direction_token}_{correlation}.pkl"
     )
 
     # Effective markers after task-specific exclusion. This is the BASE marker
     # list passed to build_graph, which expands it to per-direction labels for
     # full (2D) kinectomes.
-    exclude = EXCLUDE_MARKERS_BY_TASK.get(PATTERN_TASK, [])
+    exclude = EXCLUDE_MARKERS_BY_TASK.get(pattern_task, [])
     effective_markers = [m for m in marker_list_affect if m not in exclude]
 
     # Start nodes. For full kinectomes the graph nodes are the expanded
@@ -1008,13 +1009,13 @@ def _patterns_for_type(pattern_type, kinectome_cache, marker_list_affect, diagno
         # ── Compute from scratch ──────────────────────────────────────────────
         print("Computing patterns...")
         print(f"  Reference group : {PATTERN_REFERENCE_GROUP}")
-        print(f"  Task            : {PATTERN_TASK}")
+        print(f"  Task            : {pattern_task}")
         print(f"  Kinectomes      : {'full' if full else 'directional (AP, ML, V)'}")
         print(f"  Pattern type    : {pattern_type}  ({pattern_type_label})")
         print(f"  Lengths         : {PATTERN_MIN_LENGTH}–{PATTERN_MAX_LENGTH}")
         print(f"  Results file    : {pickle_path.name}")
         if exclude:
-            print(f"  Excluding markers for {PATTERN_TASK}: {exclude}")
+            print(f"  Excluding markers for {pattern_task}: {exclude}")
 
         # Load kinectomes once — reused for all (length, start_node) combinations
         # and for all pattern types.
@@ -1028,22 +1029,22 @@ def _patterns_for_type(pattern_type, kinectome_cache, marker_list_affect, diagno
             print("  Using the kinectomes already loaded for the previous pattern type.")
         all_kinectomes = kinectome_cache['all_kinectomes']
 
-        # Keep only PATTERN_TASK; participants without all directions are excluded.
+        # Keep only pattern_task; participants without all directions are excluded.
         task_kinectomes = {}
         dropped_at_filter = {}
         for group in all_kinectomes:
             task_kinectomes[group] = {}
             dropped_at_filter[group] = []
             for sub_id, sub_data in all_kinectomes[group].items():
-                if PATTERN_TASK not in sub_data:
+                if pattern_task not in sub_data:
                     dropped_at_filter[group].append(f"{sub_id}(no_task)")
                     continue
-                for kin in sub_data[PATTERN_TASK]:
-                    dirs = sub_data[PATTERN_TASK][kin]
+                for kin in sub_data[pattern_task]:
+                    dirs = sub_data[pattern_task][kin]
                     present = [d for d in analysis_directions if dirs.get(d) is not None]
                     if len(present) == len(analysis_directions):
                         task_kinectomes[group][sub_id] = {
-                            PATTERN_TASK: {kin: dirs}
+                            pattern_task: {kin: dirs}
                         }
                     else:
                         missing = [d for d in analysis_directions if d not in present]
@@ -1102,7 +1103,7 @@ def _patterns_for_type(pattern_type, kinectome_cache, marker_list_affect, diagno
                         subject_group2=compare_group,
                         kinematics=kinematics_list[0],
                         direction=direction,
-                        task=PATTERN_TASK,
+                        task=pattern_task,
                     )
                     if result is not None:
                         ref_pattern = group_patterns.get(ref_group, {}).get(direction, {})
@@ -1325,7 +1326,8 @@ def _patterns_for_type(pattern_type, kinectome_cache, marker_list_affect, diagno
 def patterns_main(marker_list_affect, diagnosis, kinematics_list, task_names,
                   tracking_systems, run, pd_on, base_path, result_base_path,
                   full, correlation):
-    """Run the pattern analysis (pipeline Step 3) for every ``PATTERN_TYPE``.
+    """Run the pattern analysis (pipeline Step 3) for every task in
+    ``TASK_NAMES`` and every ``PATTERN_TYPE``.
 
     ``PATTERN_TYPE`` can be a single type or a list of types. Each type is
     analysed separately (own results file, summary CSV and agreement table);
@@ -1340,7 +1342,7 @@ def patterns_main(marker_list_affect, diagnosis, kinematics_list, task_names,
     kinematics_list : list[str]
         Kinematic types (e.g. ``['acc']``).
     task_names : list[str]
-        Tasks to load (``PATTERN_TASK`` must be one of them).
+        Tasks to analyse (``TASK_NAMES``).
     tracking_systems : list[str]
         Tracking systems (e.g. ``['omc']``).
     run : list[str]
@@ -1359,21 +1361,26 @@ def patterns_main(marker_list_affect, diagnosis, kinematics_list, task_names,
     Returns
     -------
     dict
-        ``{pattern_type: {(pattern_length, start_node, direction): result}}``.
+        ``{pattern_task: {pattern_type: {(pattern_length, start_node, direction): result}}}``.
     """
     from config import PATTERN_TYPE
 
     pattern_types = _pattern_types(PATTERN_TYPE)
+    pattern_tasks = list(task_names)
     kinectome_cache = {}
     results = {}
-    for pattern_type in pattern_types:
-        if len(pattern_types) > 1:
-            print(f"\n=== Pattern type: {pattern_type} ({_PATTERN_TYPE_LABEL[pattern_type]}) ===")
-        results[pattern_type] = _patterns_for_type(
-            pattern_type, kinectome_cache, marker_list_affect, diagnosis,
-            kinematics_list, task_names, tracking_systems, run, pd_on,
-            base_path, result_base_path, full, correlation
-        )
+    for pattern_task in pattern_tasks:
+        if len(pattern_tasks) > 1:
+            print(f"\n##### Pattern task: {pattern_task} #####")
+        results[pattern_task] = {}
+        for pattern_type in pattern_types:
+            if len(pattern_types) > 1:
+                print(f"\n=== Pattern type: {pattern_type} ({_PATTERN_TYPE_LABEL[pattern_type]}) ===")
+            results[pattern_task][pattern_type] = _patterns_for_type(
+                pattern_type, pattern_task, kinectome_cache, marker_list_affect,
+                diagnosis, kinematics_list, task_names, tracking_systems, run,
+                pd_on, base_path, result_base_path, full, correlation
+            )
     return results
 
 

@@ -476,11 +476,15 @@ def centrality_main(diagnosis, kinematics_list, task_names, tracking_systems, ru
 
     condition_present = [p for p in condition_labels if p in present_prefixes]
     other_present = sorted(p for p in present_prefixes if p not in condition_labels)
+    print(f"[centrality] Condition tasks analysed: {condition_present or 'none'}"
+          f" | other tasks: {other_present or 'none'}")
+    if len(condition_present) == 1:
+        print("[centrality] Only one condition task - no within-group comparison across conditions.")
 
     # --- Condition tasks (e.g. walking speeds): between and within groups ---
     if condition_present:
         results = analyze_centrality_statistics_by_community(
-            centrality_df, consensus_communities, condition_labels, alpha=0.05,
+            centrality_df, consensus_communities, condition_present, alpha=0.05,
             correction_methods=correction_methods,
             remove_outliers=REMOVE_OUTLIERS, outlier_k=OUTLIER_IQR_K,
         )
@@ -489,7 +493,7 @@ def centrality_main(diagnosis, kinematics_list, task_names, tracking_systems, ru
         plot_community_nodal_strength(
             centrality_df, consensus_communities, results,
             save_dir=Path(result_base_path) / "community_plots",
-            conditions=condition_labels, correction_method=correction_methods[0],
+            conditions=condition_present, correction_method=correction_methods[0],
             y_limits=CENTRALITY_PLOT_YLIM,
         )
 
