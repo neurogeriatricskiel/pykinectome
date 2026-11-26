@@ -37,6 +37,8 @@ plots/
 *.tar.gz
 
 # --- Local scratch files ----------------------------------------------------
+writing/
+*.docx
 test.py
 test.ipynb
 diagnose_cohort_loading.py

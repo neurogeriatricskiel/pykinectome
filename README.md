@@ -48,6 +48,35 @@ Main packages: `numpy`, `scipy`, `pandas`, `networkx`, `statsmodels`, `scikit-le
 
 `main.py` checks the settings before any computation (marker lists, tasks, single kinematics/run/tracking system for the analyses, ...) and stops with an explanation if something does not fit.
 
+### Runtime
+
+With the default settings a full analysis takes hours, not minutes. As a reference, Steps 2–6 for one task (directional kinectomes, ~40 participants, ~40 gait cycles each) took about 2 hours on a laptop with `N_JOBS = 4`; full kinectomes (66 × 66) and several tasks take correspondingly longer. The main costs are:
+
+- **Step 4:** Louvain is run `LOUVAIN_ITERATIONS` times on every gait-cycle kinectome, for every resolution in `MODULARITY_RESOLUTION_LIST`, followed by `MODULARITY_N_PERMUTATIONS` group permutations.
+- **Step 6:** persistent homology of every gait cycle, and `TDA_N_PERMUTATIONS` / `TDA_FP_N_PERMUTATIONS` refits of the classifiers.
+- **Steps 2 and 3:** `N_PERMUTATIONS`, `N_SUBSAMPLES` and the number of candidate patterns (`PATTERN_MAX_LENGTH`).
+
+Tips:
+
+- Set `N_JOBS` to the number of physical CPU cores (default 1). Results do not depend on `N_JOBS`.
+- For a first test of your data and settings, use reduced values, then switch back to the defaults for the final results:
+
+  | Setting | Default | Quick test |
+  |---------|---------|------------|
+  | `LOUVAIN_ITERATIONS` | 100 | 10 |
+  | `MODULARITY_RESOLUTION_LIST` | `[1.0, 1.5, 2.0]` | `[1.0]` |
+  | `MODULARITY_N_PERMUTATIONS` | 5000 | 500 |
+  | `N_PERMUTATIONS` | 10000 | 500 |
+  | `N_SUBSAMPLES` | 5000 | 100 |
+  | `TASK_COMPARE_N_PERMUTATIONS` | 10000 | 500 |
+  | `TDA_N_PERMUTATIONS` | 1000 | 100 |
+  | `TDA_FP_N_PERMUTATIONS` | 1000 | 100 |
+  | `PATTERN_MAX_LENGTH` | 8 | 4 |
+
+  The quick-test values are fine for checking that everything runs, but p-values from few permutations are coarse (the smallest possible p is 1/(n+1)), so do not report them.
+- Run one step at a time (switch off the others in section 2 of `config.py`). Long computations are cached in the results folder, so a later run with unchanged settings reuses them.
+- On a laptop, disable sleep while it runs; a suspended computer pauses the analysis.
+
 ---
 
 ## Pipeline steps
