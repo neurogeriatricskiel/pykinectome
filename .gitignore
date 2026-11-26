@@ -1,21 +1,52 @@
-src/fingerprint.py
+# --- Local settings (paths to your data) ------------------------------------
+config_local.py
+
+# --- Participant data and pipeline outputs: never commit --------------------
+data/
+kinectomes/
+results/
+results_debugged/
+*.tsv
+*.csv
+*.xlsx
+*.xls
+*.c3d
+*.mat
+*.npy
+*.npz
+*.pkl
+
+# --- Figures, videos, documents, archives -----------------------------------
+plots/
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.svg
+*.tif
+*.tiff
+*.eps
+*.pdf
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.webm
+*.zip
+*.7z
+*.tar.gz
+
+# --- Local scratch files ----------------------------------------------------
 test.py
 test.ipynb
-test_plot*
-allegiance_matrix*
-pp0*
-std_*
-*.png
-src/data_utils/plotting_for_manuscript.py
-src/preprocessing/plot_interpolated.py
-src/kinectome1_revision.py
 diagnose_cohort_loading.py
 pattern_length_diagnostic.py
-
-# Result files
-results/
-*.npy
-*.pkl
+src/fingerprint.py
+src/kinectome1_revision.py
+src/data_utils/plotting_for_manuscript.py
+src/preprocessing/plot_interpolated.py
+presentations/
+submission/
 __pycache__/
 *.pyc
 .venv/
