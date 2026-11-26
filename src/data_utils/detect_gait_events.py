@@ -5,9 +5,10 @@ detect_gait_events.py — Gait event detection from optical motion capture.
 Detects initial contacts (ICs) from the left and right heel markers using the
 Bonci et al. (2022) method, ported from MATLAB.
 
-ICs are only kept between the start and end walkway cone markers
-(``start_1/start_2`` and ``end_1/end_2``); the gate is derived from the
-marker positions in each recording.
+The heel is compared with the pelvis along the current walking direction
+(direction of the pelvis velocity), so recordings may contain walking in any
+lab direction, and turns. With cone markers (``start_1/start_2`` and
+``end_1/end_2``), ICs are only kept between the start and end lines.
 
 The pipeline entry point is ``detect_events_from_dataframe``, called through
 ``data_loader.detect_gait_events_from_data``.
@@ -21,6 +22,8 @@ Reference:
 
 Author: Ported to Python from MATLAB (Bonci, MOBILISE-D project)
 """
+
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -156,93 +159,94 @@ def find_walkway_bounds(df: pd.DataFrame, mm_to_m: bool, fs: float = 200) -> tup
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Pelvis reference
+# Pelvis reference and walking direction
 # ══════════════════════════════════════════════════════════════════════════════
 
-def compute_pelvis_ap(df: pd.DataFrame, mm_to_m: bool) -> np.ndarray | None:
-    """Mid-pelvis AP reference for IC detection.
-
-    Uses mid-PSIS x as the primary reference (mirrors GE_Zeni.m).
-    If one or both PSIS markers are missing or fully NaN, falls back to
-    mid-ASIS x, then to the average of all available pelvic markers.
-    Any remaining NaN gaps are filled by linear interpolation.
-
-    All four pelvic markers (L/R ASIS, L/R PSIS) are rigidly connected,
-    so any available subset gives a valid AP reference.
-
-    Parameters
-    ----------
-    df : pd.DataFrame
-        Raw motion capture data.
-    mm_to_m : bool
-        Convert from mm to m before returning.
-
-    Returns
-    -------
-    np.ndarray or None
-        Pelvis AP signal, or None if no pelvic markers are found at all.
-    """
-    pelvic_candidates = [
-        ['l_psis_POS_x', 'r_psis_POS_x'],   # preferred: mid-PSIS
-        ['l_asis_POS_x', 'r_asis_POS_x'],   # fallback: mid-ASIS
-        ['l_psis_POS_x'],                    # single PSIS
-        ['r_psis_POS_x'],
-        ['l_asis_POS_x'],                    # single ASIS
-        ['r_asis_POS_x'],
-    ]
-
-    mid_x = None
-    used = None
-    for cols in pelvic_candidates:
-        available = [c for c in cols if c in df.columns]
-        if not available:
-            continue
-        signals = np.array([df[c].values.astype(float) for c in available])
-        candidate = np.nanmean(signals, axis=0)
-        if not np.all(np.isnan(candidate)):
-            mid_x = candidate
-            used = available
-            break
-
-    if mid_x is None:
+def _marker_xy(df: pd.DataFrame, marker: str) -> np.ndarray | None:
+    cols = [f'{marker}_POS_x', f'{marker}_POS_y']
+    if not all(c in df.columns for c in cols):
         return None
+    return df[cols].values.astype(float)
 
-    if len(used) < 2:
-        print(f"  WARNING: only {used[0]} available for pelvis AP reference.")
-    elif used != ['l_psis_POS_x', 'r_psis_POS_x']:
-        print(f"  NOTE: using {used} as pelvis AP reference (preferred PSIS markers unavailable).")
 
-    if mm_to_m:
-        mid_x = mid_x / 1000.0
+def compute_pelvis_xy(df: pd.DataFrame, psis_markers, pelvis_markers,
+                      mm_to_m: bool) -> np.ndarray:
+    """Horizontal pelvis reference position for IC detection, shape (N, 2).
 
-    return pd.Series(mid_x).interpolate(method='linear', limit_direction='both').values
+    Mean of the PSIS markers (as in Bonci et al. 2022 / Zeni et al. 2008);
+    if none of them is usable, the mean of all available pelvis markers.
+    Remaining gaps are filled by linear interpolation.
+
+    Raises
+    ------
+    ValueError
+        If no pelvis marker is available.
+    """
+    for markers in (psis_markers, pelvis_markers):
+        trajs = [t for t in (_marker_xy(df, m) for m in markers) if t is not None]
+        if not trajs:
+            continue
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', RuntimeWarning)   # all-NaN frames
+            xy = np.nanmean(np.stack(trajs), axis=0)
+        if np.all(np.isnan(xy)):
+            continue
+        if markers is not psis_markers:
+            print(f"  NOTE: PSIS markers unavailable, using the mean of {list(markers)} "
+                  f"as pelvis reference.")
+        if mm_to_m:
+            xy = xy / 1000.0
+        return pd.DataFrame(xy).interpolate(limit_direction='both').values
+
+    raise ValueError(f"No pelvis marker found (looked for {list(psis_markers)} and "
+                     f"{list(pelvis_markers)}); gait events cannot be detected.")
+
+
+def walking_direction(pelvis_xy: np.ndarray, fs: float, fc: float = 0.5,
+                      min_speed: float = 0.1) -> np.ndarray:
+    """Unit vector of the horizontal walking direction for every frame, (N, 2).
+
+    Direction of the pelvis velocity (m/s), low-pass filtered at ``fc`` Hz to
+    remove the within-stride oscillation. Frames slower than ``min_speed``
+    (standing, turning on the spot) get the direction interpolated from the
+    neighbouring frames.
+    """
+    vel = np.gradient(pelvis_xy, axis=0) * fs
+    vel = butter_lowpass(vel, fc, fs, order=2)
+    speed = np.linalg.norm(vel, axis=1)
+    heading = vel / np.where(speed > 0, speed, np.nan)[:, None]
+    heading[speed < min_speed] = np.nan
+    if np.all(np.isnan(heading)):
+        raise ValueError(f"The pelvis never moves faster than {min_speed} m/s; "
+                         f"no walking direction can be determined.")
+    heading = pd.DataFrame(heading).interpolate(limit_direction='both').values
+    return heading / np.linalg.norm(heading, axis=1)[:, None]
 
 
 # ══════════════════════════════════════════════════════════════════════════════
 # IC detection
 # ══════════════════════════════════════════════════════════════════════════════
 
-def detect_IC_bonci(heel_x: np.ndarray, pelvis_x: np.ndarray,
-                   fs: float) -> np.ndarray:
+def detect_IC_bonci(heel_ap: np.ndarray, fs: float) -> np.ndarray:
     """
     Detect Initial Contacts using Bonci et al. (2022).
 
-    ICs are positive peaks of (heel_x - pelvis_x) where the velocity
-    transitions from positive to negative (zero-crossing at the peak).
+    ICs are positive peaks of the heel position relative to the pelvis along
+    the walking direction (heel furthest in front of the pelvis), where the
+    velocity changes from positive to negative.
 
     Parameters
     ----------
-    heel_x   : filtered AP heel position [m], full signal length
-    pelvis_x : AP pelvis reference [m],       full signal length
-    fs       : sampling frequency [Hz]
+    heel_ap : heel position minus pelvis position, projected on the walking
+              direction [m], full signal length
+    fs      : sampling frequency [Hz]
 
     Returns
     -------
     IC : 0-based frame indices (in the full signal) of detected ICs
     """
-    rel      = heel_x - pelvis_x
-    peaks, _ = find_peaks(rel, prominence=0.05)
-    vel      = np.diff(rel) * fs
+    peaks, _ = find_peaks(heel_ap, prominence=0.05)
+    vel = np.diff(heel_ap) * fs
 
     IC = []
     for p in peaks:
@@ -259,31 +263,42 @@ def detect_IC_bonci(heel_x: np.ndarray, pelvis_x: np.ndarray,
 
 def detect_events_from_dataframe(df: pd.DataFrame, fs: float,
                                   fc: float = 7.0,
-                                  mm_to_m: bool = True) -> tuple[dict, int, int]:
+                                  mm_to_m: bool = True,
+                                  use_cones: bool = True,
+                                  heel_markers=('l_heel', 'r_heel'),
+                                  psis_markers=('l_psis', 'r_psis'),
+                                  pelvis_markers=('l_asis', 'r_asis', 'l_psis', 'r_psis'),
+                                  ) -> tuple[dict, int, int]:
     """Detect gait events directly from a motion capture DataFrame.
 
     Runs the Bonci et al. (2022) detection on an already-loaded DataFrame.
+    The heel and pelvis are compared along the current walking direction
+    (from the pelvis velocity), so participants may walk in any direction of
+    the lab and may turn (e.g. back-and-forth walking).
 
     Detects:
-    - Walkway gate (``frame_start``, ``frame_end``) from cone markers.
-    - Left and right initial contacts (ICs) within the gate.
+    - Walking window (``frame_start``, ``frame_end``): from the cone markers
+      (``use_cones=True``) or the whole recording.
+    - Left and right initial contacts (ICs) within the window.
 
     Parameters
     ----------
     df : pd.DataFrame
-        Raw motion capture data.  Must contain:
-
-        - ``l_heel_POS_x/y/z``, ``r_heel_POS_x/y/z`` — heel markers
-        - ``l_psis_POS_x``, ``r_psis_POS_x`` — pelvis reference markers
-        - ``start_1_POS_x/y``, ``start_2_POS_x/y`` — start cone markers
-        - ``end_1_POS_x/y``,   ``end_2_POS_x/y``   — end cone markers
-
+        Raw motion capture data with ``<marker>_POS_<x|y|z>`` columns for the
+        heel and pelvis markers (and the cone markers ``start_1/2``,
+        ``end_1/2`` if ``use_cones``).
     fs : float
         Sampling frequency in Hz.
     fc : float, optional
         Low-pass filter cutoff in Hz.  Default 7 Hz (Bonci et al. 2022).
     mm_to_m : bool, optional
         Convert marker positions from mm to m before processing.  Default True.
+    use_cones : bool, optional
+        Gate the events with the walkway cone markers.
+    heel_markers : tuple[str, str]
+        Left and right heel marker names.
+    psis_markers, pelvis_markers : sequence of str
+        Pelvis reference markers (PSIS preferred, any pelvis marker as fallback).
 
     Returns
     -------
@@ -292,38 +307,33 @@ def detect_events_from_dataframe(df: pd.DataFrame, fs: float,
         Each value is a dict with key ``'IC'``: array of 0-based frame indices
         of detected initial contacts (in full-signal frame space).
     frame_start : int
-        First frame of the walkway gate (0-based).
+        First frame of the walking window (0-based).
     frame_end : int
-        Last frame of the walkway gate (0-based).
+        End of the walking window (0-based; exclusive when used for slicing).
     """
     N = len(df)
 
-    # Walkway gate from cone markers
-    frame_start, frame_end = find_walkway_bounds(df, mm_to_m, fs=fs)
+    if use_cones:
+        frame_start, frame_end = find_walkway_bounds(df, mm_to_m, fs=fs)
+    else:
+        frame_start, frame_end = 0, N - 1
 
-    # Pelvis AP reference (full signal)
-    pelvis_x_full = compute_pelvis_ap(df, mm_to_m)
+    pelvis_xy = compute_pelvis_xy(df, psis_markers, pelvis_markers, mm_to_m)
+    pelvis_flt = butter_lowpass(pelvis_xy, fc, fs)
+    heading = walking_direction(pelvis_flt, fs)
 
     results = {}
-    for side, prefix in [('left', 'l'), ('right', 'r')]:
-        heel_cols = [f'{prefix}_heel_POS_x',
-                     f'{prefix}_heel_POS_y',
-                     f'{prefix}_heel_POS_z']
+    for side, marker in zip(['left', 'right'], heel_markers):
+        heel_cols = [f'{marker}_POS_x', f'{marker}_POS_y', f'{marker}_POS_z']
 
         if not all(c in df.columns for c in heel_cols):
-            print(f"  WARNING: heel columns missing for {side} — skipping.")
+            print(f"  WARNING: heel columns missing for {side} ({marker}) — skipping this side.")
             continue
 
-        heel_raw = df[heel_cols].values.astype(float)
-        heel_flt = filter_marker(heel_raw, fs, fc, mm_to_m)
+        heel_flt = filter_marker(df[heel_cols].values.astype(float), fs, fc, mm_to_m)
+        heel_ap = np.einsum('ij,ij->i', heel_flt[:, :2] - pelvis_flt, heading)
 
-        if pelvis_x_full is None:
-            print("  WARNING: pelvis markers not found — using mean heel x.")
-            pelvis_x = np.full(N, np.nanmean(heel_flt[:, 0]))
-        else:
-            pelvis_x = pelvis_x_full
-
-        IC_all = detect_IC_bonci(heel_flt[:, 0], pelvis_x, fs)
+        IC_all = detect_IC_bonci(heel_ap, fs)
         IC = IC_all[(IC_all >= frame_start) & (IC_all <= frame_end)]
 
         print(f"  {side.capitalize()} ICs in gate: {len(IC)}")
