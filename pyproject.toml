@@ -3,7 +3,7 @@ name = "pykinectome"
 version = "0.0.1"
 description = "Kinectomes: whole-body inter-segmental coordination matrices from optical motion capture during walking, with group analyses (patterns, modularity, centrality, topological data analysis)."
 authors = [
-    {name = "Karolina", email = "karolina.saegner@uksh.de"}
+    {name = "Karolina Saegner"}
 ]
 readme = "README.md"
 license = "AGPL-3.0-or-later"

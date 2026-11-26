@@ -252,7 +252,7 @@ If you use pykinectome, please cite the accompanying paper (reference to be adde
 
 ## License
 
-Copyright (C) 2026 Karolina Sägner
+Copyright (C) 2026 Karolina Saegner
 
 This program is free software: you can redistribute it and/or modify it under the terms of the GNU Affero General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See [LICENSE](LICENSE) for the full text.
 
@@ -260,5 +260,6 @@ In short: you may use, study, modify and share the code, also for research and t
 
 ## Contact
 
-Karolina Sägner — Neurogeriatrics, UKSH / Kiel University
-`karolina.saegner@uksh.de`
+Karolina Saegner — Neurogeriatrics, UKSH / Kiel University
+
+Questions and bug reports: please open an issue on GitHub.
