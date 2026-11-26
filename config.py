@@ -368,7 +368,8 @@ N_PERMUTATIONS = 10000
 PERMUTATION_SEED = 0
 
 # Body parts within which marker labels are shuffled (names from
-# MARKER_LIST_AFFECT; markers not listed here are never shuffled).
+# MARKER_LIST_AFFECT; markers not listed here are never shuffled). Whole markers
+# are shuffled: in full kinectomes the AP, ML and V rows of a marker move together.
 PERMUTATION_BODY_PARTS = {
     "upper_body": ['head', 'sternum', 'shoulder_las', 'shoulder_mas',
                    'asis_las', 'asis_mas', 'psis_las', 'psis_mas',
@@ -482,7 +483,9 @@ MODULARITY_THRESHOLD_LIST = [1.1, 1.3, 1.5, 1.7, 1.9]
 # threshold, task and direction.
 MODULARITY_CORRECTION_METHOD = "fdr_bh"
 
-# Permutations for comparing the two group allegiance matrices
+# Permutations for comparing the two group allegiance matrices. Same test as
+# Step 2: whole markers are shuffled within PERMUTATION_BODY_PARTS (in full
+# kinectomes the AP, ML and V rows of a marker move together).
 MODULARITY_N_PERMUTATIONS = 5000
 
 

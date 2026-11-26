@@ -23,7 +23,8 @@ see ``graphs.build_graph``). For every value in ``MODULARITY_RESOLUTION_LIST``:
 4. **Modularity Q** per participant, for the literature communities and the
    participant's own communities, plotted against the resolution.
 5. **Permutation test** between the two group allegiance matrices
-   (``MODULARITY_N_PERMUTATIONS``).
+   (``MODULARITY_N_PERMUTATIONS``; whole markers shuffled within body parts,
+   see ``permutation.permute``).
 
 Independently of the resolution (computed once):
 
@@ -2005,8 +2006,9 @@ def allegiance_permutation_tests(average_group_allegiance_matrices, diagnosis, t
     """Compare the two group allegiance matrices with a permutation test.
 
     Uses ``permutation.permute`` (Spearman's rho between the upper triangles;
-    marker labels shuffled within the body parts of
-    ``PERMUTATION_BODY_PARTS``). Histograms go to
+    whole markers shuffled within the body parts of
+    ``PERMUTATION_BODY_PARTS``; in full kinectomes the AP, ML and V rows of
+    a marker move together and keep their direction). Histograms go to
     ``modularity/allegiance_matrices/``; rho and p of all comparisons are
     saved to ``modularity/allegiance_permutation_reso_<resolution>.csv``.
 

@@ -7,6 +7,10 @@ of the control group) are compared with Spearman's rho between their
 off-diagonal (upper-triangle) elements. The null distribution is built by
 randomly shuffling the marker labels of one group kinectome, separately
 within each body part of ``PERMUTATION_BODY_PARTS`` (``config.py``).
+Whole markers are shuffled: in full kinectomes the AP, ML and V rows of a
+marker move together and keep their direction (``head_AP`` can only take
+the place of another marker's AP row). The same test compares the group
+allegiance matrices in Step 4.
 
 - ``permutation_test_one_p``: run the test for every task / kinematic signal
   / direction and plot the group kinectomes (used by
@@ -100,7 +104,9 @@ def permute(matrix1, matrix2, marker_list, task, matrix_type, kinematic, directi
     shuffling the marker labels of ``matrix1`` ``n_iter`` times, separately
     within each body part of ``PERMUTATION_BODY_PARTS``
     (``get_adaptive_subgroups``); every shuffle is a uniformly random
-    permutation within each body part. The random stream is seeded with
+    permutation of the markers within each body part. In a full kinectome a
+    marker's AP, ML and V rows move together and keep their direction (whole
+    markers are shuffled, not single rows). The random stream is seeded with
     ``PERMUTATION_SEED``. A histogram of the null distribution is saved.
 
     Parameters
@@ -139,11 +145,17 @@ def permute(matrix1, matrix2, marker_list, task, matrix_type, kinematic, directi
         raise ValueError(f"Matrices of shape {matrix1.shape} and {matrix2.shape} do not match "
                          f"{len(marker_list)} marker labels.")
 
-    # Row positions of the members of each body part (computed once)
-    subgroups = get_adaptive_subgroups(marker_list)
-    position = {m: i for i, m in enumerate(marker_list)}
-    group_positions = [np.array([position[m] for m in members], dtype=int)
-                       for members in subgroups.values() if len(members) > 1]
+    # Whole markers are shuffled: in a full kinectome the AP, ML and V rows of a
+    # marker always move together and keep their direction, so 'head_AP' can
+    # only take the place of another marker's AP row, never of an ML or V row.
+    # rows_of[base] = matrix rows of that marker, in direction order.
+    rows_of = {}
+    for i, label in enumerate(marker_list):
+        rows_of.setdefault(_base_name(label), []).append(i)
+    subgroups = get_adaptive_subgroups(list(rows_of))
+    # One (n_markers, n_rows_per_marker) array of row positions per body part
+    group_rows = [np.array([rows_of[m] for m in members], dtype=int)
+                  for members in subgroups.values() if len(members) > 1]
 
     # Observed similarity
     m2_v = upper(matrix2)
@@ -154,10 +166,11 @@ def permute(matrix1, matrix2, marker_list, task, matrix_type, kinematic, directi
     rhos = np.empty(n_iter)
     for it in range(n_iter):
         # order[i] = row of matrix1 placed at position i. Within each body part
-        # the rows are assigned by position from a uniform random permutation.
+        # the markers are reassigned by a uniform random permutation; each
+        # marker's rows go to the same directions of the new marker.
         order = np.arange(len(marker_list))
-        for pos in group_positions:
-            order[pos] = pos[rng.permutation(len(pos))]
+        for rows in group_rows:
+            order[rows] = rows[rng.permutation(len(rows))]
         shuffled1 = matrix1[np.ix_(order, order)]
         rhos[it], _ = stats.spearmanr(upper(shuffled1), m2_v)
 
