@@ -212,6 +212,7 @@ pykinectome/
 ├── main.py                          # entry point: runs the steps switched on in config.py
 ├── config.py                        # all settings
 ├── README.md
+├── LICENSE                          # GNU AGPL-3.0
 ├── pyproject.toml, uv.lock
 └── src/
     ├── kinectome.py                 # Step 1: kinectome computation
@@ -246,6 +247,14 @@ pykinectome/
 ## Citation
 
 If you use pykinectome, please cite the accompanying paper (reference to be added on publication).
+
+## License
+
+Copyright (C) 2026 Karolina Sägner
+
+This program is free software: you can redistribute it and/or modify it under the terms of the GNU Affero General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See [LICENSE](LICENSE) for the full text.
+
+In short: you may use, study, modify and share the code, also for research and teaching. If you distribute a modified version, or make one available to others over a network, you must release its complete source code under the same license. The dependency giotto-tda (used in Step 6) is licensed under the AGPL-3.0 as well.
 
 ## Contact
 
