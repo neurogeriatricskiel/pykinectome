@@ -1,201 +1,178 @@
 # pykinectome
 
-A Python pipeline for computing and analysing **kinectomes** — full-body inter-segmental coordination matrices built from optical motion capture data during walking tasks.
+A Python pipeline for computing and analysing **kinectomes** — whole-body inter-segmental coordination matrices built from optical motion capture data during walking.
 
-Kinectomes capture the pairwise correlation structure of kinematic signals (position, velocity, or acceleration) across all tracked body segments simultaneously, for each gait cycle. The pipeline supports group comparisons, community detection, centrality analysis, dominant coordination pattern identification, and time-lag analysis.
+A kinectome is the matrix of pairwise correlations between the kinematic signals (position, velocity or acceleration) of all tracked body segments within one gait-cycle window. The pipeline computes one kinectome per window and participant and compares a clinical group with age-matched controls: average and variability kinectomes, dominant coordination patterns, community structure (modularity), segment centrality and topological data analysis.
 
-Based on the Keep Control lab dataset (BIDS-formatted optical motion capture, 200 Hz).
+It was developed for the Keep Control dataset (BIDS-formatted optical motion capture at 200 Hz; people with Parkinson's disease and healthy controls), but every dataset-specific choice is a setting in `config.py`.
 
 ---
 
 ## Method references
 
-- **Kinectome concept:** Troisi Lopez et al. (2022). *The kinectome: A comprehensive kinematic map of human motion in health and disease.* Annals of the New York Academy of Sciences. 
+- **Kinectome:** Troisi Lopez et al. (2022). *The kinectome: A comprehensive kinematic map of human motion in health and disease.* Annals of the New York Academy of Sciences.
 - **Gait event detection:** Bonci et al. (2022). *An algorithm for accurate marker-based gait event detection in healthy and pathological populations during complex motor tasks.* Frontiers in Bioengineering and Biotechnology.
 - **Reference communities:** Kluge et al. (2021); Warmerdam et al. (2021); Meyns et al. (2013).
 
 ---
 
-## Requirements
+## Installation
 
-- Python ≥ 3.10
-- Dependencies managed with [uv](https://docs.astral.sh/uv/):
+Python ≥ 3.10. Dependencies are managed with [uv](https://docs.astral.sh/uv/):
 
 ```bash
+git clone https://github.com/neurogeriatricskiel/pykinectome.git
+cd pykinectome
 uv sync
 ```
 
-Key packages: `numpy`, `scipy`, `pandas`, `networkx`, `python-louvain`, `matplotlib`, `seaborn`, `statsmodels`, `kineticstoolkit`, `scikit-learn`.
+Main packages: `numpy`, `scipy`, `pandas`, `networkx`, `statsmodels`, `scikit-learn`, `kineticstoolkit`, `giotto-tda`, `matplotlib`, `seaborn`.
 
 ---
 
 ## Quick start
 
-1. **Edit `config.py`** — this is the only file you need to touch. Set your paths, recording parameters, marker lists, and analysis settings.
+1. **Edit `config.py`.** It is the only file you need to touch: paths, recording settings, groups, markers, which steps to run and all analysis settings. Every setting is explained in the file.
+   *Tip:* put your local paths into a file `config_local.py` next to `config.py` (git-ignored). Every name defined there overrides `config.py`, e.g.
+   ```python
+   # config_local.py
+   from pathlib import Path
+   RAW_DATA_PATH = Path("D:/study/rawdata")
+   DEMOGRAPHICS_PATH = Path("D:/study/demographics.xlsx")
+   ```
+2. **Switch on the steps** you want (`RUN_KINECTOMES = True`, ... in section 2 of `config.py`).
+3. **Run:**
+   ```bash
+   uv run python main.py
+   ```
 
-2. **Run the pipeline:**
-
-```bash
-uv run python main.py
-```
-
-All output folders are created automatically under `RESULT_BASE_PATH`.
-
----
-
-## Configuration (`config.py`)
-
-All parameters are in one place. The file is organised into five sections:
-
-### 1. Paths
-
-```python
-RAW_DATA_PATH = Path("/path/to/rawdata")   # raw BIDS motion TSV files
-BASE_PATH     = Path("/path/to/dataset")   # parent of rawdata/ and derived_data/
-RESULT_BASE_PATH = Path("results")         # all outputs go here
-DEMOGRAPHICS_PATH = BASE_PATH / "demographics_scores.xlsx"
-```
-
-### 2. Recording parameters
-
-```python
-FS = 200                        # sampling rate (Hz)
-TRACKING_SYSTEMS = ["omc"]      # "omc" and/or "imu"
-TASK_NAMES = ["walkStroop"]     # walking tasks to analyse
-RUN = ["on"]                    # medication state for PD: "on", "off", or both
-KINEMATICS = ["acc"]            # "pos", "vel", or "acc"
-```
-
-### 3. Marker lists
-
-```python
-MARKER_LIST        # markers in raw file order (matched to column names)
-MARKER_LIST_AFFECT # markers reordered by affected/less-affected side
-```
-
-### 4. Group definition
-
-Two modes — set `GROUP_MODE` to choose:
-
-**`"auto"`** (default): Groups are derived from the demographics spreadsheet at `DEMOGRAPHICS_PATH`.
-
-```python
-GROUP_MODE = "auto"
-DIAGNOSIS  = ["diagnosis_parkinson"]
-PD_ON      = ["pp065", "pp032"]   # PD subjects measured on medication
-```
-
-**`"manual"`**: Supply subject ID lists directly — no demographics file needed.
-
-```python
-GROUP_MODE    = "manual"
-TREATMENT_IDS = ["pp001", "pp003", "pp007"]
-CONTROL_IDS   = ["pp002", "pp004", "pp008"]
-```
-
-### 5. Analysis settings
-
-```python
-FULL         = False     # False = separate AP/ML/V kinectomes (recommended)
-CORRELATION  = "pears"  # "pears", "cross", or "dcor"
-INTERPOL     = True      # use gap-filled kinectome data
-TRIM_MODE    = "cone"    # "cone" = detect walkway gate from cone markers
-                         # "none" = use full recording as-is
-
-# Modularity
-COMMUNITY_THRESHOLD  = 0.7
-CLUSTERING_METHOD    = "louvain"
-CONSENSUS_COMMUNITIES = [...]   # literature-based reference communities
-```
+`main.py` checks the settings before any computation (marker lists, tasks, single kinematics/run/tracking system for the analyses, ...) and stops with an explanation if something does not fit.
 
 ---
 
-## Pipeline steps (`main.py`)
+## Pipeline steps
 
-Steps are run by calling the appropriate function in `main.py`. Steps 2–6 all read kinectomes saved by Step 1, so Step 1 only needs to run once.
+Step 1 computes the kinectomes; every other step only reads them, so Step 1 runs once per kinectome type (`FULL = True/False`).
 
-| Step | Function | Output folder |
-|------|----------|---------------|
-| 1 | `kinectome.calculate_all_kinectomes` | `BASE_PATH/derived_data/sub-<id>/kinectomes/` |
-| 2 | `kinectome_characteristics.compare_between_groups` | `results/kinectome_characteristics/` |
-| 3 | `time_lag.time_lag_main` | `results/time_lag/` |
-| 4 | `patterns.patterns_main` | `results/patterns/` |
-| 5 | `modularity.modularity_main` | `results/modularity/` |
-| 6 | `centrality.centrality_main` | `results/centrality/` |
+| Step | Setting | What it does | Output |
+|------|---------|--------------|--------|
+| 1 | `RUN_KINECTOMES` | Loads, preprocesses and splits every recording into gait-cycle windows; one kinectome per window | `KINECTOME_SAVE_PATH/sub-<id>/*.npy` |
+| 1b | `RUN_EXAMPLE_KINECTOME` | Graph and heatmap of one participant's kinectome | `kinectomes/`, `kinectome_graphs/` |
+| – | `RUN_DEMOGRAPHICS` | Demographics of the matched groups per task, with group tests | `demographics/` |
+| 2 | `RUN_KINECTOME_CHARACTERISTICS` | Group average and std kinectomes; similarity of the two groups (Spearman's rho, marker-label permutation test); stability across sample sizes | `kinectome_characteristics/` |
+| 3 | `RUN_PATTERNS` | Dominant coordination patterns (paths of strongest coupling) of the reference group; pattern strength compared between groups | `patterns/` |
+| 3b | `RUN_PATTERN_TASK_COMPARISON` | Paired comparison of pattern strength between two tasks | `pattern_task_comparison/` |
+| 4 | `RUN_MODULARITY` | Louvain communities, allegiance matrices, intra-community strength, comparison with literature communities | `modularity/`, `allegiance_matrices_with_communities/` |
+| 5 | `RUN_CENTRALITY` | Weighted degree centrality per body segment; group and condition comparisons | `centrality/`, `community_plots/` |
+| 6a | `RUN_TDA` | Persistent homology (Betti curves, persistence images and landscapes); group comparison and classification | `tda/` |
+| 6b | `RUN_TDA_FINGERPRINT` | Topological fingerprints: group classification and individual identification | `tda/` |
+
+Key tables: `kinectome_characteristics/group_kinectome_comparison.csv` (Step 2: rho and permutation p per task/direction), `patterns/summary_*.csv` (Step 3, one column set per correction method), `modularity/intra_community_strength_*.csv` (Step 4), `centrality/csv/` (Step 5), `tda/` (Step 6, including `fingerprint_summary.csv` with label-permutation p-values).
+
+All analysis outputs go to `RESULT_ROOT/<full|directional>/` (plus `exclLike-<task>/` if `EXCLUDE_LIKE_TASK` is set). Long computations are cached in the results folder and reused while the settings, groups and kinectome files are unchanged.
+
+Kinectome files are named
+
+```
+sub-<id>_task-<task>[_run-<run>]_tracksys-<sys>_<kinematics>_kinct<start>-<end>_<method>[_full].npy
+```
+
+with the window bounds in frames of the raw recording. Directional kinectomes have shape `(n_markers, n_markers, 3)` (AP, ML, V); full kinectomes `(3·n_markers, 3·n_markers)` with the AP, ML and V rows of each marker next to each other. Rows and columns follow `MARKER_LIST_AFFECT`.
 
 ---
 
-## Output structure
+## What Step 1 does
 
-```
-RESULT_BASE_PATH/
-├── kinectome_characteristics/
-│   ├── *.png                        # average and std kinectome plots
-│   ├── permutation_*.png            # permutation test histograms
-│   └── bootstrapping/
-│       └── sample_size_analysis/
-├── modularity/
-│   ├── allegiance_matrices/         # pickled avg/std allegiance matrices
-│   └── *.png                        # community and strength plots
-├── patterns/
-│   └── *.csv                        # pattern value tables
-├── centrality/
-│   ├── centrality_data_*.pkl
-│   └── csv/
-├── time_lag/
-└── community_plots/
-```
-
-Kinectomes (`.npy` files) are saved into the BIDS `derived_data/` tree:
-
-```
-BASE_PATH/derived_data/sub-<id>/kinectomes/
-    sub-<id>_task-<task>_tracksys-<sys>_<kin>_kinct<start>-<end>_<corr>[_interpol].npy
-```
+1. **Groups** (`src/data_utils/groups.py`): the clinical group and the control pool, from the demographics file (`GROUP_MODE = "auto"`) or from ID lists (`"manual"`).
+2. **Loading** (`DATA_LOADER_CLASS`, default `BIDSDataLoader`).
+3. **Gait events** (`src/data_utils/detect_gait_events.py`, Bonci et al. 2022) on the raw data: initial contacts are peaks of the heel position relative to the pelvis (PSIS) **along the current walking direction** (direction of the pelvis velocity), so participants may walk in any direction of the lab and turn. With `TRIM_MODE = "cone"`, only events between the walkway start and end lines are kept.
+4. **Preprocessing** (`src/preprocessing/`): trimming to the walking window; merging of marker clusters (`MARKER_CLUSTERS`); gap filling up to `GAP_FILL_MAX_SAMPLES` (linear); 2nd-order Butterworth low-pass of the positions (`POSITION_FILTER_HZ`); differentiation to velocity/acceleration (acceleration low-pass filtered at `ACCELERATION_FILTER_HZ`). Rows are never dropped, so frame numbers stay aligned with the gait events.
+5. **Gait-cycle windows**: from every right initial contact to the second following left initial contact (one full left and one full right stride). Windows that contain any missing sample are skipped (and counted), so every kinectome covers the whole body.
+6. **Rotation**: each window is rotated about the vertical axis so that x = walking direction of that window (AP, pelvis displacement over the window), y = left (ML), z = up (V). The rotation is proper (never mirrored), so the signs of AP and ML are the same in every window and every participant — this matters for the AP–ML, AP–V and ML–V correlations in full kinectomes.
+7. **Kinectome**: each window is resampled to `CYCLE_LENGTH` samples and the correlation matrix is computed (`CORRELATION`: Pearson, maximum cross-correlation or distance correlation).
+8. **Affected side**: left/right pairs are reordered into (less-affected, more-affected) pairs. The more-affected side is the side with the higher UPDRS III item sum (upper limbs: items 3.3–3.6; pelvis and lower limbs: 3.3, 3.7, 3.8; ties: the non-dominant side). Without UPDRS scores (e.g. controls) it is `AFFECTED_SIDE_DEFAULT`.
 
 ---
 
 ## Using your own data
 
-The pipeline is designed to be adapted for different data formats. Two things need to be configured:
+### 1. Raw data and loader
 
-### 1. Data loader
+The default loader expects BIDS-like files
 
-The default loader (`BIDSDataLoader`) navigates BIDS folder structure. To use your own:
+```
+RAW_DATA_PATH/sub-<id>/motion/sub-<id>_task-<task>[_run-<run>]_tracksys-<sys>_motion.tsv
+```
 
-1. Subclass `DataLoader` from `src/data_utils/data_loader_interface.py`
-2. Implement `load_raw_data(sub_id, task_name, tracksys, run) -> pd.DataFrame`
-3. Point `config.py` at your class:
+For any other structure, subclass `DataLoader` (`src/data_utils/data_loader_interface.py`), implement `load_raw_data(sub_id, task_name, tracksys, run)` and select it in `config.py`:
 
 ```python
 from src.data_utils.my_loader import MyDataLoader
 DATA_LOADER_CLASS = MyDataLoader
 ```
 
-Your `load_raw_data` must return a DataFrame where rows are time samples and columns follow the convention `<marker>_POS_<x|y|z>`. NaN is used for missing samples.
+`load_raw_data` returns a DataFrame with one row per sample (at `FS`), columns `<marker>_POS_<x|y|z>` (unit `POSITION_UNITS`, z vertical) and NaN for missing samples — or `None` if the recording does not exist.
 
-### 2. Trimming
+### 2. Markers (`config.py`, section 5)
 
-Set `TRIM_MODE` in `config.py`:
+- `MARKER_LIST`: the markers of the kinectome. Bilateral markers are named `l_<name>` / `r_<name>` and listed next to each other; all others are midline markers.
+- `MARKER_LIST_AFFECT`: a readable name for each kinectome row in the saved order (pairs become `<name>_las`, `<name>_mas`). All analysis settings (`EXCLUDE_MARKERS_BY_TASK`, `CONSENSUS_COMMUNITIES`, `PERMUTATION_BODY_PARTS`) use these names.
+- `MARKER_CLUSTERS`: clusters averaged into one point (e.g. four thigh markers); `{}` if your data has one marker per segment.
+- `PELVIS_MARKERS`, `PSIS_MARKERS`, `HEEL_MARKERS`: used for the walking direction and the gait events.
+- `UPPER_LIMB_MARKERS`: bilateral markers whose side follows the upper-limb UPDRS scores.
 
-- `"cone"` — walkway gate detected from cone markers (requires `start_1/2`, `end_1/2` columns in the raw data).
-- `"none"` — no trimming; full recording used as-is.
+### 3. Walking window
 
-Custom trimming strategies can be added to `src/preprocessing/trim_data.py`.
+- `TRIM_MODE = "cone"`: requires the walkway cone markers `start_1`, `start_2`, `end_1`, `end_2`.
+- `TRIM_MODE = "none"`: the whole recording.
 
-### 3. Groups
+Other strategies (force plates, trigger channel) can be added in `src/preprocessing/trim_data.py`.
 
-Set `GROUP_MODE = "manual"` in `config.py` and fill `TREATMENT_IDS` / `CONTROL_IDS` directly — no demographics file required.
+### 4. Demographics file and groups
+
+One row per participant (and per medication condition for the clinical group):
+
+| Column | Required | Description |
+|--------|----------|-------------|
+| `id` | yes | Participant number; the participant ID is `SUBJECT_ID_PREFIX` + 3 digits (`8` → `pp008`) |
+| `age` | yes | Years; used for the 1:1 age matching |
+| `DIAGNOSIS` column(s) | auto mode | 1 = clinical group (e.g. `diagnosis_parkinson`) |
+| `CONTROL_COLUMNS` column(s) | auto mode | 1 = control pool (e.g. `diagnosis_old`, `diagnosis_young`) |
+| `MEDICATION_COLUMN` | if set | `on`/`off` per row of the clinical group |
+| UPDRS III items (`updrs_3_3_rigidity_rue`, …) | no | More-affected side (see Step 1) |
+| `handedness` | no | 0 = right, 1 = left (ties of the affected side) |
+| `sex`, `height`, `weight`, `bmi`, `updrs_3_total` | no | Demographics table (each used if present) |
+
+With `GROUP_MODE = "manual"`, list the IDs in `TREATMENT_IDS` (clinical group) and `CONTROL_IDS` (control pool); the demographics file is still needed for age and affected side.
+
+In every analysis, the clinical participants with kinectomes are compared with a 1:1 age-matched control group (greedy nearest age, without replacement) drawn from the control pool — separately per task, or once for all tasks with `MATCH_SUBJECTS_ACROSS_TASKS = True`.
+
+`RUN`, `KINEMATICS` and `TRACKING_SYSTEMS` are lists: Step 1 can compute several at once, but each analysis run needs exactly one of each.
 
 ---
 
-## Gait event detection
+## Methodological notes
 
-Initial contacts (ICs) are detected automatically from heel marker trajectories using the **Bonci et al. (2022)** algorithm, implemented in `src/data_utils/detect_gait_events.py`.
+Choices and limitations worth knowing when interpreting or reporting results:
 
-Detection runs on the **raw data** (before preprocessing) so that the walkway cone marker columns are still present for the gate boundaries. The detected events are passed through the pipeline and used to define overlapping gait cycle windows, each containing one full left and one full right stride.
-
-The old approach (loading pre-computed BIDS event `.tsv` files) is preserved as commented-out code in `src/data_utils/data_loader.py` and `src/kinectome.py` for reference and easy reversion.
+- **Back-and-forth walking.** Recordings may contain turns; gait-cycle windows during turns are kept. The walking direction of a window is the pelvis displacement over the window.
+- **Missing data.** Gaps longer than `GAP_FILL_MAX_SAMPLES` stay missing, and every window touching them is skipped — also for markers that are later excluded from an analysis (`EXCLUDE_MARKERS_BY_TASK`), because kinectomes are saved whole-body. Steps 2–4 average participant kinectomes with `nanmean`; centrality skips windows whose kinectome contains NaN.
+- **Graph weights** are `r + GRAPH_WEIGHT_OFFSET` (≥ 0). "Strongest" edges are the most positive correlations; `min_weight` patterns follow the most negative correlations (anti-phase coupling), not the weakest |r|.
+- **Step 2:** the null distribution comes from shuffling marker labels of one group kinectome within body parts (`PERMUTATION_BODY_PARTS`); it tests whether the two group kinectomes are more similar than expected from the body-part structure, not whether they differ.
+- **Step 3 – reference patterns are selected and tested in the same data.** The reference group's modal pattern is chosen from that group and then compared between groups. For `max_weight` this favours higher pattern strength in the reference group. A held-out selection (e.g. split-half) would avoid this.
+- **Step 3 – ties.** If several patterns are equally common in the reference group, the first in a fixed order (sorted edge list) is used; the number of tied patterns is reported in the output (`pattern_n_tied`).
+- **Test selection by pre-tests.** Group comparisons choose between parametric and non-parametric tests with a Shapiro–Wilk test (normality) and, for t-tests and the demographics table, Levene's test (Student vs. Welch). Pre-testing changes the error rates of the final test; report the test used for each result (it is in every output table).
+- **Effect sizes:** Cohen's d with 0.2/0.5/0.8, rank-biserial r with 0.1/0.3/0.5 for small/medium/large.
+- **Outliers:** with `REMOVE_OUTLIERS`, values outside `[Q1 − k·IQR, Q3 + k·IQR]` are removed per variable and group before each test.
+- **Multiple comparisons** (families):
+  - Step 3: per pattern length and direction (all start nodes), every method in `PATTERN_CORRECTION_METHODS`;
+  - Step 3b: all lengths, directions and start nodes, first method of `PATTERN_CORRECTION_METHODS`;
+  - Step 4: intra-community strength — all tasks × directions × communities of one resolution; threshold analysis — all communities of one threshold, task and direction (`MODULARITY_CORRECTION_METHOD`);
+  - Step 5: the segments of one literature community (`CENTRALITY_CORRECTION_METHODS`);
+  - Step 6: FDR across the features of one comparison; constant features are not tested.
+- **TDA:** distance = 1 − |r|, so the sign of the correlations is ignored. Features that never die get the death value `TDA_INFINITY_SENTINEL`; H0 summaries (total/mean persistence, entropy) depend on this value. For the classifiers, the persistence-image grid is fitted on the training participants of each cross-validation split; for the label-free analyses (pixel-wise tests, landscapes, identification) on all participants. "Normalised" fingerprints divide each kinectome by its largest off-diagonal |r|.
+- **Step 4 – own communities:** communities detected per group are matched between groups by Jaccard similarity; pairs in which either community is a single segment, and communities whose values are identical in both groups, are reported as "not tested" and are not part of the correction family.
+- **Randomness:** all random steps (permutations, subsampling, Louvain, cross-validation) are seeded in `config.py`; results do not depend on `N_JOBS`.
 
 ---
 
@@ -203,58 +180,45 @@ The old approach (loading pre-computed BIDS event `.tsv` files) is preserved as 
 
 ```
 pykinectome/
-├── main.py                          # entry point — uncomment steps to run
-├── config.py                        # all parameters — edit this only
+├── main.py                          # entry point: runs the steps switched on in config.py
+├── config.py                        # all settings
 ├── README.md
-├── pyproject.toml
+├── pyproject.toml, uv.lock
 └── src/
-    ├── kinectome.py                 # kinectome computation
-    ├── kinectome_characteristics.py # group comparison + permutation tests
-    ├── modularity.py                # community detection + allegiance matrices
-    ├── patterns.py                  # dominant coordination patterns
-    ├── centrality.py                # weighted degree centrality
-    ├── time_lag.py                  # time-lag cross-correlation analysis
+    ├── kinectome.py                 # Step 1: kinectome computation
+    ├── kinectome_characteristics.py # Step 2
+    ├── patterns.py                  # Step 3 and 3b
+    ├── modularity.py                # Step 4
+    ├── centrality.py                # Step 5
+    ├── tda_kinectome.py             # Step 6a and 6b
     ├── data_utils/
     │   ├── data_loader_interface.py # abstract base class for data loading
-    │   ├── bids_data_loader.py      # BIDS-format loader (default)
-    │   ├── data_loader.py           # file I/O utilities + event detection
-    │   ├── detect_gait_events.py    # Bonci et al. (2022) IC detection
-    │   ├── groups.py                # group definition (auto or manual)
-    │   ├── select_subjects.py       # demographics-based subject selection
-    │   ├── permutation.py           # permutation + bootstrap testing
-    │   ├── plotting.py              # all figure generation
-    │   └── statistics.py            # statistical tests
+    │   ├── bids_data_loader.py      # BIDS loader (default)
+    │   ├── data_loader.py           # gait events, kinectome files, marker exclusion
+    │   ├── detect_gait_events.py    # Bonci et al. (2022) initial contacts
+    │   ├── groups.py                # groups and age matching
+    │   ├── select_subjects.py       # subject selection helpers
+    │   ├── demographics_statistics.py
+    │   ├── permutation.py           # permutation and subsampling tests
+    │   ├── statistics.py            # group and condition tests
+    │   └── plotting.py              # figures
     ├── graph_utils/
-    │   ├── graphs.py                # graph construction + centrality measures
-    │   └── kinectome2pattern.py     # subgraph pattern extraction
+    │   └── graphs.py                # graphs from kinectomes
     └── preprocessing/
-        ├── preprocessing.py         # main preprocessing chain
-        ├── trim_data.py             # walking window detection + trimming
-        ├── interpolate.py           # gap filling
-        ├── align.py                 # PCA-based walking direction alignment
-        ├── differentiation.py       # position → velocity → acceleration
-        ├── filter.py                # Butterworth low-pass filter
-        └── plot_interpolated.py     # gap-filling inspection plots
+        ├── preprocessing.py         # preprocessing chain
+        ├── trim_data.py             # walking window, marker clusters
+        ├── interpolate.py           # gap filling and filtering
+        ├── differentiation.py       # velocity, acceleration
+        └── align.py                 # rotation into the walking direction
 ```
 
 ---
 
-## Demographics file format (auto mode)
+## Citation
 
-When `GROUP_MODE = "auto"`, the demographics spreadsheet at `DEMOGRAPHICS_PATH` must contain at minimum:
+If you use pykinectome, please cite the accompanying paper (reference to be added on publication).
 
-| Column | Type | Description |
-|--------|------|-------------|
-| `id` | int | Numeric subject ID (pipeline formats as `pp001`) |
-| `age` | float | Age in years (used for control matching) |
-| `diagnosis_parkinson` | 0/1 | 1 = has Parkinson's disease |
-| `diagnosis_old` | 0/1 | 1 = older healthy control |
-| `diagnosis_young` | 0/1 | 1 = younger healthy control |
-| `med_state` | str | `'on'` or `'off'` (PD subjects only) |
+## Contact
 
----
-
-## Author
-
-Karolina Sägner — Neurogeriatrics, UKSH / Kiel University  
+Karolina Sägner — Neurogeriatrics, UKSH / Kiel University
 `karolina.saegner@uksh.de`
