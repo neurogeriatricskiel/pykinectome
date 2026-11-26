@@ -30,9 +30,10 @@ def check_normality(data, alpha=0.05):
     
     try:
         _, p_value = stats.shapiro(data)
-        return p_value > alpha
-    except:
-        return True  # Assume normal if test fails
+    except ValueError as e:
+        print(f"  WARNING: Shapiro-Wilk test failed ({e}); normality assumed.")
+        return True  # Assume normal if the test cannot be run
+    return p_value > alpha
 
 
 def check_equal_variances(groups, alpha=0.05):
@@ -45,9 +46,10 @@ def check_equal_variances(groups, alpha=0.05):
     
     try:
         _, p_value = stats.levene(*groups)
-        return p_value > alpha
-    except:
-        return True  # Assume equal variances if test fails
+    except ValueError as e:
+        print(f"  WARNING: Levene test failed ({e}); equal variances assumed.")
+        return True  # Assume equal variances if the test cannot be run
+    return p_value > alpha
 
 
 def iqr_keep_mask(values, k):
@@ -159,7 +161,8 @@ def perform_pairwise_posthoc(data_long, dependent_var='value', subject_var='subj
                     'median1': np.median(values1),
                     'median2': np.median(values2)
                 })
-            except:
+            except ValueError as e:
+                print(f"    Post-hoc Wilcoxon test {level1} vs {level2} skipped: {e}")
                 continue
     
     if not pairwise_results:
@@ -236,6 +239,43 @@ def perform_between_group_comparison(group_data, group_labels, alpha=0.05):
     }
 
 
+def _posthoc_for_test(df, test):
+    """Pairwise post-hoc tests of one within-group test of
+    :func:`analyze_centrality_statistics_by_community`.
+
+    Rebuilds the long-format data of the test's group, segment and direction
+    (participants with at least two conditions) and runs
+    :func:`perform_pairwise_posthoc`. Returns its result (None if there is
+    nothing to test).
+    """
+    segment, direction = test['variable'].rsplit('_', 1)
+    group_df = df[df['group'] == test['group']]
+    speed_columns = [f"{segment}_{speed}_{direction}" for speed in test['speeds_tested']]
+    available_columns = [col for col in speed_columns if col in df.columns]
+    if not available_columns:
+        return None
+
+    rm_data_posthoc = []
+    for _, row in group_df.iterrows():
+        for speed_col in available_columns:
+            if not pd.isna(row[speed_col]):
+                rm_data_posthoc.append({
+                    'subject_id': row['subject_id'],
+                    'speed': speed_col.split('_')[-2],
+                    'value': row[speed_col]
+                })
+    if not rm_data_posthoc:
+        return None
+
+    rm_df_posthoc = pd.DataFrame(rm_data_posthoc)
+    subject_counts = rm_df_posthoc.groupby('subject_id')['speed'].count()
+    complete_subjects = subject_counts[subject_counts >= 2].index
+    rm_df_posthoc = rm_df_posthoc[rm_df_posthoc['subject_id'].isin(complete_subjects)]
+    if rm_df_posthoc.empty:
+        return None
+    return perform_pairwise_posthoc(rm_df_posthoc)
+
+
 def analyze_centrality_statistics_by_community(df, consensus_communities, conditions, alpha=0.05,
                                                correction_methods=('fdr_bh',),
                                                remove_outliers=True, outlier_k=1.5):
@@ -246,7 +286,9 @@ def analyze_centrality_statistics_by_community(df, consensus_communities, condit
     2. Within each group, across conditions, per segment and direction
        (repeated-measures ANOVA if every condition is normally distributed,
        otherwise Friedman test), with Wilcoxon post-hoc tests (Bonferroni)
-       for significant results.
+       for results with more than two conditions that are significant under
+       at least one correction method (stored once per test as
+       ``posthoc_results``, with ``posthoc_methods`` = those methods).
 
     Segments belong to a community by their base marker name, so full
     kinectomes (segments 'head_AP', 'head_ML', ...) and directional ones
@@ -469,7 +511,7 @@ def analyze_centrality_statistics_by_community(df, consensus_communities, condit
                         speed_groups = rm_df.groupby('speed')['value'].apply(list).to_dict()
                         use_parametric = True
                         
-                        if len(speed_groups) == 3 and all(len(vals) >= 3 for vals in speed_groups.values()):
+                        if all(len(vals) >= 3 for vals in speed_groups.values()):
                             for speed_vals in speed_groups.values():
                                 if not check_normality(speed_vals, alpha):
                                     use_parametric = False
@@ -520,89 +562,50 @@ def analyze_centrality_statistics_by_community(df, consensus_communities, condit
         # Apply multiple comparison corrections within this community for within-group tests
         if within_group_tests:
             p_values = [test['p_value'] for test in within_group_tests]
-            
+
             for method in correction_methods:
                 try:
                     rejected, p_corrected, _, _ = multipletests(p_values, alpha=alpha, method=method)
-                    
-                    print(f"\nWithin-group results for Community {community_idx + 1} (corrected with {method.upper()}):")
-                    print(f"{'Group':<12} {'Variable':<18} {'Test':<20} {'Statistic':<12} {'p-value':<12} {'p-corrected':<12} {'Significant':<12}")
-                    print("-" * 115)
-                    
-                    for i, test in enumerate(within_group_tests):
-                        sig = "Yes" if rejected[i] else "No"
-                        print(f"{test['group']:<12} {test['variable']:<18} {test['test_name']:<20} "
-                              f"{test['test_statistic']:<12.3f} {test['p_value']:<12.4f} {p_corrected[i]:<12.4f} {sig:<12}")
-                        
-                        # Add corrected results
-                        test[f'p_corrected_{method}'] = p_corrected[i]
-                        test[f'significant_{method}'] = rejected[i]
-                        
-                        # Perform post-hoc tests if significant
-                        if rejected[i] and len(test['speeds_tested']) > 2:
-                            try:
-                                # Better variable name parsing
-                                variable_parts = test['variable'].split('_')
-                                if len(variable_parts) >= 2:
-                                    direction = variable_parts[-1]  # Last part is direction
-                                    segment = '_'.join(variable_parts[:-1])  # Everything else is segment
-                                else:
-                                    continue
-                                
-                                # Get the original data for post-hoc analysis
-                                group_df = df[df['group'] == test['group']].copy()
-                                speed_columns = [f"{segment}_{speed}_{direction}" for speed in test['speeds_tested']]
-                                available_columns = [col for col in speed_columns if col in df.columns]
-                                
-                                if not available_columns:
-                                    continue
-                                
-                                # Reconstruct rm_data for post-hoc
-                                rm_data_posthoc = []
-                                for idx, row in group_df.iterrows():
-                                    subject_id = row['subject_id']
-                                    for speed_col in available_columns:
-                                        if not pd.isna(row[speed_col]):
-                                            speed = speed_col.split('_')[-2]
-                                            rm_data_posthoc.append({
-                                                'subject_id': subject_id,
-                                                'speed': speed,
-                                                'value': row[speed_col]
-                                            })
-                                
-                                if not rm_data_posthoc:
-                                    continue
-                                
-                                rm_df_posthoc = pd.DataFrame(rm_data_posthoc)
-                                
-                                # Filter to complete subjects
-                                subject_counts = rm_df_posthoc.groupby('subject_id')['speed'].count()
-                                complete_subjects = subject_counts[subject_counts >= 2].index
-                                rm_df_posthoc = rm_df_posthoc[rm_df_posthoc['subject_id'].isin(complete_subjects)]
-                                
-                                if rm_df_posthoc.empty:
-                                    continue
-                                
-                                posthoc_results = perform_pairwise_posthoc(rm_df_posthoc)
-                                
-                                if posthoc_results:
-                                    test['posthoc_results'] = posthoc_results
-                                    print(f"    Post-hoc comparisons:")
-                                    print(f"    {'Comparison':<20} {'p-value':<12} {'p-corrected':<12} {'Significant':<12}")
-                                    print(f"    {'-'*60}")
-                                    
-                                    for ph_result in posthoc_results:
-                                        ph_sig = "Yes" if ph_result['significant'] else "No"
-                                        print(f"    {ph_result['comparison']:<20} {ph_result['p_value']:<12.4f} "
-                                              f"{ph_result['p_corrected']:<12.4f} {ph_sig:<12}")
-                                        
-                            except Exception as e:
-                                print(f"    Error in post-hoc analysis: {e}")
-                                continue
-                
-                except Exception as e:
+                except ValueError as e:
                     print(f"Error applying {method} correction: {e}")
-        
+                    continue
+
+                print(f"\nWithin-group results for Community {community_idx + 1} (corrected with {method.upper()}):")
+                print(f"{'Group':<12} {'Variable':<18} {'Test':<20} {'Statistic':<12} {'p-value':<12} {'p-corrected':<12} {'Significant':<12}")
+                print("-" * 115)
+
+                for i, test in enumerate(within_group_tests):
+                    sig = "Yes" if rejected[i] else "No"
+                    print(f"{test['group']:<12} {test['variable']:<18} {test['test_name']:<20} "
+                          f"{test['test_statistic']:<12.3f} {test['p_value']:<12.4f} {p_corrected[i]:<12.4f} {sig:<12}")
+
+                    # Add corrected results
+                    test[f'p_corrected_{method}'] = p_corrected[i]
+                    test[f'significant_{method}'] = rejected[i]
+
+            # Post-hoc tests (Wilcoxon, Bonferroni within the test) for every
+            # test with more than two conditions that is significant under at
+            # least one correction method. The post-hoc results do not depend
+            # on the correction method, so they are computed once per test;
+            # 'posthoc_methods' lists the methods under which the omnibus test
+            # is significant (use the post-hoc results only for those).
+            for test in within_group_tests:
+                sig_methods = [m for m in correction_methods if test.get(f'significant_{m}', False)]
+                if not sig_methods or len(test['speeds_tested']) <= 2:
+                    continue
+                posthoc_results = _posthoc_for_test(df, test)
+                if posthoc_results:
+                    test['posthoc_results'] = posthoc_results
+                    test['posthoc_methods'] = sig_methods
+                    print(f"    Post-hoc comparisons for {test['group']} {test['variable']} "
+                          f"(omnibus significant with {', '.join(sig_methods)}):")
+                    print(f"    {'Comparison':<20} {'p-value':<12} {'p-corrected':<12} {'Significant':<12}")
+                    print(f"    {'-'*60}")
+                    for ph_result in posthoc_results:
+                        ph_sig = "Yes" if ph_result['significant'] else "No"
+                        print(f"    {ph_result['comparison']:<20} {ph_result['p_value']:<12.4f} "
+                              f"{ph_result['p_corrected']:<12.4f} {ph_sig:<12}")
+
         # Summary for this community
         results['summary_by_community'][community_idx] = {
             'n_between_group_tests': len([test for test in between_group_tests if test['community'] == community_idx]),

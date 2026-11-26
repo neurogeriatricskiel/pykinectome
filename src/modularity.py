@@ -8,30 +8,40 @@ see ``graphs.build_graph``). For every value in ``MODULARITY_RESOLUTION_LIST``:
 
 1. **Allegiance matrices.** Louvain community detection is run
    ``LOUVAIN_ITERATIONS`` times on every single-gait-cycle kinectome
-   (reproducible via ``LOUVAIN_SEED``). The share of runs in which two
-   segments end up in the same community gives an allegiance matrix, which is
-   averaged per participant and then per group.
+   (reproducible via ``LOUVAIN_SEED``; ``N_JOBS`` worker processes, results
+   do not depend on ``N_JOBS``). The share of runs in which two segments end
+   up in the same community gives an allegiance matrix, which is averaged per
+   participant and then per group.
 2. **Communities.** Segments whose allegiance is >= ``COMMUNITY_THRESHOLD``
    are linked; the connected components are the communities (per participant
    and per group).
-3. **Intra-community strength.** Mean edge weight within each community, for
-   (a) the literature communities ``CONSENSUS_COMMUNITIES`` and (b) each
-   group's own communities (aligned between groups), compared between groups
-   (Mann-Whitney U, outliers removed within each group, ``MODULARITY_CORRECTION_METHOD``).
-4. **Modularity Q** per participant, for both community sets, plotted against
-   the resolution.
+3. **Intra-community strength** for each group's own communities (aligned
+   between groups), compared between groups (Mann-Whitney U, outliers
+   removed within each group, ``MODULARITY_CORRECTION_METHOD``). Matched
+   community pairs in which either community is a singleton (no
+   intra-community edges) are not tested.
+4. **Modularity Q** per participant, for the literature communities and the
+   participant's own communities, plotted against the resolution.
 5. **Permutation test** between the two group allegiance matrices
    (``MODULARITY_N_PERMUTATIONS``).
 
-Independently of the resolution, the **threshold analysis** compares, per
-literature community, the share of intra-community edges above each value of
-``MODULARITY_THRESHOLD_LIST``.
+Independently of the resolution (computed once):
 
+- **Intra-community strength** for the literature communities
+  ``CONSENSUS_COMMUNITIES``, compared between groups.
+- **Threshold analysis**: per literature community, the share of
+  intra-community edges with a weight >= each value of
+  ``MODULARITY_THRESHOLD_LIST``.
+
+Every analysis except the allegiance matrices works on the graph of each
+participant's average kinectome (``load_subject_graphs``, loaded once).
 Outputs go to ``RESULT_BASE_PATH/modularity/``.
 """
 
 import pickle
 import random
+import time
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -43,19 +53,15 @@ from statsmodels.stats.multitest import multipletests
 
 from src.data_utils import permutation, plotting
 from src.data_utils.data_loader import (exclude_markers_from_kinectome, expand_marker_list,
-                                        load_kinectomes)
-from src.data_utils.groups import get_matched_groups_for_task
+                                        kinectome_cache_key, load_kinectomes)
+from src.data_utils.groups import (CONTROL_GROUP, clinical_group_name, get_matched_groups_for_task,
+                                   run_for_subject)
 from src.data_utils.statistics import iqr_keep_mask
 from src.graph_utils.graphs import build_graph, jaccard_complete_communities
 
 
-# ── Helpers for full vs directional kinectome support ────────────────────────
+# ── Helpers ──────────────────────────────────────────────────────────────────
 _DIRS3 = ['AP', 'ML', 'V']
-
-
-def _disease_label(diagnosis):
-    """Group name of the clinical group, e.g. 'diagnosis_parkinson' -> 'Parkinson'."""
-    return f"{diagnosis[0][10:].capitalize()}"
 
 
 def _matched_groups(diagnosis, task_names):
@@ -87,24 +93,67 @@ def _in_task_group(sub_id, task_name, is_disease, task_disease_ids, task_control
     return sub_id in roster.get(task_name, [])
 
 
+def _subject_tasks(diagnosis, task_names, runs, pd_on, matched_groups):
+    """Every participant/task of the matched groups, with its medication condition.
+
+    Yields
+    ------
+    group, sub_id, task, run : str, str, str, str or None
+        ``run`` is ``runs[0]`` for the clinical group (``'on'`` for
+        ``PD_ON``) and None for controls (``groups.run_for_subject``).
+    """
+    task_disease_ids, task_control_ids, disease_ids, control_ids = matched_groups
+    disease_label = clinical_group_name(diagnosis)
+    for sub_id in disease_ids + control_ids:
+        is_disease = sub_id in disease_ids
+        group = disease_label if is_disease else CONTROL_GROUP
+        sub_run = run_for_subject(sub_id, runs[0], disease_ids, pd_on)
+        for task in task_names:
+            if _in_task_group(sub_id, task, is_disease, task_disease_ids, task_control_ids):
+                yield group, sub_id, task, sub_run
+
+
+def _load_reduced_kinectomes(kinectome_dir, sub_id, task, tracksys, run, kinematics, full,
+                             correlation_method, marker_list, exclude):
+    """Load the gait-cycle kinectomes of one participant/task and remove the
+    excluded markers.
+
+    Returns
+    -------
+    kinectomes : list[np.ndarray] or None
+        None if the participant has no kinectomes for this task.
+    effective_marker_list : list[str]
+        Base marker names of the reduced kinectomes.
+    """
+    effective_marker_list = [m for m in marker_list if m not in exclude]
+    kinectomes = load_kinectomes(kinectome_dir, sub_id, task, tracksys, run, kinematics, full,
+                                 correlation_method)
+    if not kinectomes:
+        return None, effective_marker_list
+    if exclude:
+        # Always reduce with the ORIGINAL marker list
+        kinectomes = [exclude_markers_from_kinectome(k, marker_list, exclude)[0] for k in kinectomes]
+    return kinectomes, effective_marker_list
+
+
 def _empty_scores(diagnosis, disease_ids, control_ids, task_names, kinematics_list, full):
     """Nested ``{group: {sub_id: {task: {kinematic: {direction: None}}}}}`` dict."""
     _dir_init = {"full": None} if full else {"AP": None, "ML": None, "V": None}
     return {
-        _disease_label(diagnosis): {sub_id: {task: {kinematics: dict(_dir_init)
-                                                    for kinematics in kinematics_list}
-                                             for task in task_names}
-                                    for sub_id in disease_ids},
-        "Control": {sub_id: {task: {kinematics: dict(_dir_init)
-                                    for kinematics in kinematics_list}
-                             for task in task_names}
-                    for sub_id in control_ids},
+        clinical_group_name(diagnosis): {sub_id: {task: {kinematics: dict(_dir_init)
+                                                         for kinematics in kinematics_list}
+                                                  for task in task_names}
+                                         for sub_id in disease_ids},
+        CONTROL_GROUP: {sub_id: {task: {kinematics: dict(_dir_init)
+                                        for kinematics in kinematics_list}
+                                 for task in task_names}
+                        for sub_id in control_ids},
     }
 
 
 def _group_colors(groups):
     """Plot colours: blue for controls, red for the clinical group."""
-    return {g: '#3498DB' if g == 'Control' else '#E74C3C' for g in groups}
+    return {g: '#3498DB' if g == CONTROL_GROUP else '#E74C3C' for g in groups}
 
 
 def _direction_labels_for_graphs(graphs):
@@ -113,25 +162,7 @@ def _direction_labels_for_graphs(graphs):
     return ['full'] if len(graphs) == 1 else list(_DIRS3)
 
 
-def _expand_markers(marker_list):
-    """Expand base marker names to per-direction labels (head -> head_AP/ML/V)."""
-    return [f"{m}_{d}" for m in marker_list for d in _DIRS3]
-
-
-def _exclude_markers_full_aware(matrix, marker_list, exclude, full):
-    """Marker exclusion that works for both directional and full kinectomes.
-
-    For full kinectomes the matrix is (n*3)x(n*3) with per-direction rows/cols,
-    so both the label list and the exclude list are expanded to per-direction
-    labels before slicing. Returns (reduced_matrix, reduced_label_list) where
-    the label list is expanded (length n*3) for full and base (length n) for
-    directional — matching the matrix dimension either way.
-    """
-    if full:
-        labels = _expand_markers(marker_list)
-        excl = [f"{m}_{d}" for m in exclude for d in _DIRS3]
-        return exclude_markers_from_kinectome(matrix, labels, excl)
-    return exclude_markers_from_kinectome(matrix, marker_list, exclude)
+_WARNED_UNASSIGNED = set()
 
 
 def _consensus_for_graph(consensus_communities, full, exclude=None, node_labels=None):
@@ -144,7 +175,8 @@ def _consensus_for_graph(consensus_communities, full, exclude=None, node_labels=
                       partition matches the (possibly reduced) graph.
     ``node_labels`` : the graph's actual node labels. If given, communities are
                       intersected with them and any uncovered node is placed in
-                      a final community, guaranteeing a valid partition.
+                      an extra, final community (with a warning, printed once
+                      per set of nodes), guaranteeing a valid partition.
     """
     exclude = set(exclude or ())
     communities = [{m for m in community if m not in exclude}
@@ -159,51 +191,125 @@ def _consensus_for_graph(consensus_communities, full, exclude=None, node_labels=
         covered = set().union(*communities) if communities else set()
         leftover = nodes - covered
         if leftover:                                      # graph nodes in no community
+            key = frozenset(leftover)
+            if key not in _WARNED_UNASSIGNED:
+                _WARNED_UNASSIGNED.add(key)
+                print(f"  WARNING: {len(leftover)} graph node(s) are in no CONSENSUS_COMMUNITIES "
+                      f"community and are added as an extra community: {sorted(leftover)}")
             communities.append(leftover)
     return communities
 
 
-def _reduce_and_build_graphs(matrix, marker_list, exclude, full):
-    """Apply marker exclusion (if any) and build graphs, handling full and
-    directional kinectomes uniformly.
+# =============================================================================
+# Graphs of the participants' average kinectomes
+# =============================================================================
 
-    Returns (graphs, base_marker_list, node_label_list) where:
-      - graphs is the list from build_graph (1 for full, 3 for directional),
-      - base_marker_list is the reduced BASE marker list (what build_graph was
-        given; length n),
-      - node_label_list is the list of actual graph-node labels: expanded
-        per-direction labels (length n*3) for full, base names (length n) for
-        directional. Use node_label_list to map community indices back to names.
+class SubjectGraphs:
+    """Graphs of every participant's average kinectome (see :func:`load_subject_graphs`).
+
+    Attributes
+    ----------
+    entries : dict
+        ``{(group, sub_id, task, kinematic): (graphs, node_labels, exclude)}``:
+        ``graphs`` from ``build_graph`` (one full graph, or AP/ML/V),
+        ``node_labels`` the graph node names in matrix row order,
+        ``exclude`` the base marker names removed for this task.
     """
-    # Reduced base marker list (used as build_graph input; it expands internally
-    # for a 2D full matrix, and labels nodes directly for directional slices).
-    base_markers = [m for m in marker_list if m not in exclude] if exclude else list(marker_list)
 
-    if exclude:
-        reduced_matrix, _ = _exclude_markers_full_aware(matrix, marker_list, exclude, full)
-    else:
-        reduced_matrix = matrix
+    def __init__(self, entries, skeleton):
+        self.entries = entries
+        self._skeleton = skeleton
 
-    graphs = build_graph(reduced_matrix, base_markers)
-    node_labels = _expand_markers(base_markers) if full else base_markers
-    return graphs, base_markers, node_labels
+    def items(self):
+        """``(key, (graphs, node_labels, exclude))`` pairs."""
+        return self.entries.items()
+
+    def empty_scores(self):
+        """Empty ``{group: {sub_id: {task: {kinematic: {direction: None}}}}}`` dict
+        for all matched participants."""
+        return _empty_scores(*self._skeleton)
+
+
+def load_subject_graphs(diagnosis, kinematics_list, task_names, tracking_systems, runs, pd_on,
+                        marker_list, full, correlation_method, matched_groups=None):
+    """Load every participant's kinectomes once and build the graphs of their
+    average kinectome.
+
+    The average kinectome is the element-wise ``np.nanmean`` across gait
+    cycles (NaN entries are counted and reported). Markers in
+    ``EXCLUDE_MARKERS_BY_TASK`` are removed first. Medication condition:
+    ``runs[0]`` (``groups.run_for_subject``); tracking system:
+    ``tracking_systems[0]``.
+
+    Parameters
+    ----------
+    diagnosis, kinematics_list, task_names, tracking_systems, runs, pd_on :
+        See :func:`modularity_main`.
+    marker_list : list[str]
+        Marker names (``MARKER_LIST_AFFECT``).
+    full : bool
+        Full or directional kinectomes.
+    correlation_method : str
+        Correlation method of the kinectomes.
+    matched_groups : tuple, optional
+        Output of :func:`_matched_groups` (computed if not given).
+
+    Returns
+    -------
+    SubjectGraphs
+    """
+    from config import EXCLUDE_MARKERS_BY_TASK, KINECTOME_SAVE_PATH
+
+    if matched_groups is None:
+        matched_groups = _matched_groups(diagnosis, task_names)
+    _, _, disease_ids, control_ids = matched_groups
+
+    entries = {}
+    missing = []
+    for kinematics in kinematics_list:
+        for group, sub_id, task, run in _subject_tasks(diagnosis, task_names, runs, pd_on, matched_groups):
+            exclude = EXCLUDE_MARKERS_BY_TASK.get(task, [])
+            kinectomes, effective_marker_list = _load_reduced_kinectomes(
+                KINECTOME_SAVE_PATH, sub_id, task, tracking_systems[0], run, kinematics, full,
+                correlation_method, marker_list, exclude)
+            if kinectomes is None:
+                missing.append(f"{group}/{sub_id}/{task}/run={run}")
+                continue
+
+            stack = np.stack(kinectomes, axis=0)
+            n_nan = int(np.isnan(stack).sum())
+            if n_nan:
+                print(f"    {sub_id}/{task}: {n_nan} NaN entries across {len(kinectomes)} kinectomes "
+                      f"(ignored in the average kinectome)")
+            avg_kinectome = np.nanmean(stack, axis=0)
+
+            graphs = build_graph(avg_kinectome, effective_marker_list)
+            node_labels = expand_marker_list(effective_marker_list) if full else effective_marker_list
+            entries[(group, sub_id, task, kinematics)] = (graphs, node_labels, exclude)
+
+    if missing:
+        print(f"  WARNING: no kinectomes for {len(missing)} matched participant/task "
+              f"combination(s); they are left out: {missing}")
+    print(f"  Average-kinectome graphs of {len(entries)} participant/task combinations loaded.")
+
+    return SubjectGraphs(entries, (diagnosis, disease_ids, control_ids, task_names, kinematics_list, full))
 
 
 # =============================================================================
 # Allegiance matrices
 # =============================================================================
 
-def run_louvain(G, clustering_method, num_iterations=100, resolution=1.0, seed=None):
-    """Run community detection ``num_iterations`` times and return all partitions.
+def run_louvain(G, clustering_method, num_iterations=None, resolution=1.0, seed=None):
+    """Run Louvain community detection ``num_iterations`` times and return all partitions.
 
     Parameters
     ----------
     G : nx.Graph
         Weighted graph.
     clustering_method : str
-        ``'louvain'`` (``'leiden'`` needs a networkx backend that provides it).
-    num_iterations : int
-        Number of runs.
+        Must be ``'louvain'`` (the only supported method).
+    num_iterations : int, optional
+        Number of runs; default ``LOUVAIN_ITERATIONS``.
     resolution : float
         Resolution parameter.
     seed : random.Random or int or None
@@ -215,47 +321,58 @@ def run_louvain(G, clustering_method, num_iterations=100, resolution=1.0, seed=N
     list[list[set]]
         One partition (list of node sets) per run.
     """
-    partitions = []
+    if clustering_method != 'louvain':
+        raise ValueError(f"Unknown CLUSTERING_METHOD '{clustering_method}'. Only 'louvain' is supported.")
+    if num_iterations is None:
+        from config import LOUVAIN_ITERATIONS
+        num_iterations = LOUVAIN_ITERATIONS
 
-    for _ in range(num_iterations):
-        if clustering_method == 'louvain':
-            partition = nx.community.louvain_communities(G, weight='weight', resolution=resolution, seed=seed)
-        elif clustering_method == 'leiden':
-            partition = nx.community.leiden_communities(G, weight='weight', resolution=resolution, seed=seed)
-        else:
-            raise ValueError(f"Unknown CLUSTERING_METHOD '{clustering_method}'. Expected 'louvain'.")
-        partitions.append(partition)
-
-    return partitions
+    return [nx.community.louvain_communities(G, weight='weight', resolution=resolution, seed=seed)
+            for _ in range(num_iterations)]
 
 
 def compute_allegiance_matrix(partitions, marker_list, num_nodes):
-    """Allegiance matrix: share of partitions in which two nodes share a community."""
+    """Allegiance matrix: share of partitions in which two nodes share a community.
+
+    Parameters
+    ----------
+    partitions : list[list[set]]
+        Partitions (e.g. from :func:`run_louvain`).
+    marker_list : list[str]
+        Node names in matrix row order.
+    num_nodes : int
+        Matrix size (``len(marker_list)``).
+
+    Returns
+    -------
+    np.ndarray
+        ``(num_nodes, num_nodes)`` allegiance matrix.
+    """
     allegiance_matrix = np.zeros((num_nodes, num_nodes))
 
     for partition in partitions:
         node_to_community = {}
         for comm_idx, community in enumerate(partition):
             for node in community:
-                node_to_community[node] = comm_idx  # Map each marker name to its community index
-
-        for i, marker_i in enumerate(marker_list):
-            for j, marker_j in enumerate(marker_list):
-                if node_to_community.get(marker_i) == node_to_community.get(marker_j):  
-                    allegiance_matrix[i, j] += 1
+                node_to_community[node] = comm_idx
+        # Nodes missing from the partition share the label -1 (as before)
+        labels = np.array([node_to_community.get(m, -1) for m in marker_list])
+        allegiance_matrix += labels[:, None] == labels[None, :]
 
     allegiance_matrix /= len(partitions)  # Normalize by number of iterations
-    
+
     return allegiance_matrix
 
 
-def all_allegiance_matrices_for_subject(kinectomes, marker_list, clustering_method, resolution=1.0, seed_key=()):
+def all_allegiance_matrices_for_subject(kinectomes, marker_list, clustering_method, resolution=1.0, seed_key=(),
+                                        num_iterations=None, louvain_seed=None):
     """Allegiance matrix of every gait-cycle kinectome of one participant/task.
 
     Each gait cycle (and direction) gets its own random stream, derived from
-    ``LOUVAIN_SEED``, ``seed_key`` (participant, task, kinematic), the cycle
+    ``louvain_seed``, ``seed_key`` (participant, task, kinematic), the cycle
     index and the direction. Results are therefore reproducible and do not
-    depend on which other participants are analysed.
+    depend on which other participants are analysed, or on the process that
+    computes them.
 
     Parameters
     ----------
@@ -269,6 +386,10 @@ def all_allegiance_matrices_for_subject(kinectomes, marker_list, clustering_meth
         Resolution parameter.
     seed_key : tuple
         Identifies the participant/task/kinematic for the random streams.
+    num_iterations : int, optional
+        Louvain runs per cycle; default ``LOUVAIN_ITERATIONS``.
+    louvain_seed : int, optional
+        Base seed; default ``LOUVAIN_SEED``.
 
     Returns
     -------
@@ -277,56 +398,77 @@ def all_allegiance_matrices_for_subject(kinectomes, marker_list, clustering_meth
         'V': [...]}`` for directional ones; one allegiance matrix per cycle.
     """
     from config import LOUVAIN_ITERATIONS, LOUVAIN_SEED
+    if num_iterations is None:
+        num_iterations = LOUVAIN_ITERATIONS
+    if louvain_seed is None:
+        louvain_seed = LOUVAIN_SEED
 
     def _rng(cycle_idx, direction):
-        key = "|".join(str(k) for k in (LOUVAIN_SEED, *seed_key, cycle_idx, direction))
+        key = "|".join(str(k) for k in (louvain_seed, *seed_key, cycle_idx, direction))
         return random.Random(key)
 
-    # Direction keys from the first kinectome's graph count:
-    # 'full' for full (2D) kinectomes, 'AP'/'ML'/'V' for directional (3D) ones.
     if not kinectomes:
         return {}
-    n_graphs = len(build_graph(kinectomes[0], marker_list))
-    if n_graphs == 1:
-        all_allegiance_matrices = {"full": []}
-    else:
-        all_allegiance_matrices = {"AP": [], "ML": [], "V": []}
+    # Direction keys: 'full' for full (2D) kinectomes, 'AP'/'ML'/'V' for directional (3D) ones
+    directions = ['full'] if kinectomes[0].ndim == 2 else list(_DIRS3)
+    node_labels = expand_marker_list(marker_list) if kinectomes[0].ndim == 2 else list(marker_list)
+    all_allegiance_matrices = {d: [] for d in directions}
 
     for cycle_idx, kinectome in enumerate(kinectomes):
         graphs = build_graph(kinectome, marker_list)
-
-        if len(graphs) == 1:
-            # Single (full) graph: nodes are the expanded per-direction labels.
-            G = graphs[0]
-            partitions = run_louvain(G, clustering_method, num_iterations=LOUVAIN_ITERATIONS,
-                                     resolution=resolution, seed=_rng(cycle_idx, "full"))
-            marker_list_exp = expand_marker_list(marker_list)
-            allegiance_matrix = compute_allegiance_matrix(partitions, marker_list_exp, num_nodes=G.number_of_nodes())
-            all_allegiance_matrices["full"].append(np.array(allegiance_matrix))
-        else:
-            # Three graphs (AP, ML, V)
-            for idx, direction in enumerate(["AP", "ML", "V"]):
-                G = graphs[idx]
-                partitions = run_louvain(G, clustering_method, num_iterations=LOUVAIN_ITERATIONS,
-                                         resolution=resolution, seed=_rng(cycle_idx, direction))
-                allegiance_matrix = compute_allegiance_matrix(partitions, marker_list, num_nodes=G.number_of_nodes())
-                all_allegiance_matrices[direction].append(np.array(allegiance_matrix))
+        for direction, G in zip(directions, graphs):
+            partitions = run_louvain(G, clustering_method, num_iterations=num_iterations,
+                                     resolution=resolution, seed=_rng(cycle_idx, direction))
+            allegiance_matrix = compute_allegiance_matrix(partitions, node_labels, num_nodes=G.number_of_nodes())
+            all_allegiance_matrices[direction].append(allegiance_matrix)
 
     return all_allegiance_matrices
 
 
+def _allegiance_job(job):
+    """Average allegiance matrix of one participant/task (worker of
+    :func:`compute_allegiance_matrices`; top-level so it can be pickled).
+
+    Parameters
+    ----------
+    job : dict
+        Arguments of :func:`_load_reduced_kinectomes` and
+        :func:`all_allegiance_matrices_for_subject`.
+
+    Returns
+    -------
+    avg : dict[str, np.ndarray] or None
+        ``{direction: average allegiance matrix}``; None without kinectomes.
+    n_cycles : int
+    """
+    kinectomes, effective_marker_list = _load_reduced_kinectomes(
+        job['kinectome_dir'], job['sub_id'], job['task'], job['tracksys'], job['run'],
+        job['kinematics'], job['full'], job['correlation_method'], job['marker_list'], job['exclude'])
+    if kinectomes is None:
+        return None, 0
+    allegiance_matrices = all_allegiance_matrices_for_subject(
+        kinectomes, effective_marker_list, job['clustering_method'], job['resolution'],
+        seed_key=(job['sub_id'], job['task'], job['kinematics']),
+        num_iterations=job['num_iterations'], louvain_seed=job['louvain_seed'])
+    avg = {direction: np.mean(mats, axis=0) for direction, mats in allegiance_matrices.items()}
+    return avg, len(kinectomes)
+
+
 def compute_allegiance_matrices(diagnosis, kinematics_list, task_names, tracking_systems, runs, pd_on,
                                 marker_list, full, correlation_method, clustering_method, resolution,
-                                matched_groups):
+                                matched_groups, n_jobs=1):
     """Average allegiance matrix of every participant (across gait cycles).
 
     Markers in ``EXCLUDE_MARKERS_BY_TASK`` are removed from the kinectomes
-    before community detection.
+    before community detection. Participants/tasks are processed in
+    ``n_jobs`` worker processes; because every gait cycle has its own random
+    stream, the result does not depend on ``n_jobs``.
 
     Parameters
     ----------
     diagnosis, kinematics_list, task_names, tracking_systems, runs, pd_on :
-        See :func:`modularity_main`.
+        See :func:`modularity_main` (``runs[0]`` and ``tracking_systems[0]``
+        are used).
     marker_list : list[str]
         Marker names (``MARKER_LIST_AFFECT``).
     full : bool
@@ -339,86 +481,100 @@ def compute_allegiance_matrices(diagnosis, kinematics_list, task_names, tracking
         Resolution parameter.
     matched_groups : tuple
         Output of :func:`_matched_groups`.
+    n_jobs : int
+        Number of worker processes (1 = serial, in this process).
 
     Returns
     -------
     dict
         ``{group: {sub_id: {task: {kinematic: {direction: matrix or None}}}}}``.
     """
-    from config import EXCLUDE_MARKERS_BY_TASK, KINECTOME_SAVE_PATH
+    from config import EXCLUDE_MARKERS_BY_TASK, KINECTOME_SAVE_PATH, LOUVAIN_ITERATIONS, LOUVAIN_SEED
 
-    task_disease_ids, task_control_ids, disease_sub_ids, matched_control_sub_ids = matched_groups
-    disease_label = _disease_label(diagnosis)
-
+    _, _, disease_sub_ids, matched_control_sub_ids = matched_groups
     all_avg_allegiance = _empty_scores(diagnosis, disease_sub_ids, matched_control_sub_ids,
                                        task_names, kinematics_list, full)
 
-    _all_subs = disease_sub_ids + matched_control_sub_ids
-    print(f"  modularity_analysis: Louvain on {len(_all_subs)} subjects × gait cycles...")
+    keys, jobs = [], []
     for kinematics in kinematics_list:
-        for _sub_idx, sub_id in enumerate(_all_subs):
-            is_disease = sub_id in disease_sub_ids
-            group = disease_label if is_disease else "Control"
-            print(f"  [{_sub_idx+1}/{len(_all_subs)}] {sub_id} ({group})", flush=True)
+        for group, sub_id, task, run in _subject_tasks(diagnosis, task_names, runs, pd_on, matched_groups):
+            keys.append((group, sub_id, task, kinematics))
+            jobs.append({
+                'kinectome_dir': KINECTOME_SAVE_PATH, 'sub_id': sub_id, 'task': task,
+                'tracksys': tracking_systems[0], 'run': run, 'kinematics': kinematics, 'full': full,
+                'correlation_method': correlation_method, 'marker_list': list(marker_list),
+                'exclude': list(EXCLUDE_MARKERS_BY_TASK.get(task, [])),
+                'clustering_method': clustering_method, 'resolution': resolution,
+                'num_iterations': LOUVAIN_ITERATIONS, 'louvain_seed': LOUVAIN_SEED,
+            })
 
-            for tracksys in tracking_systems:
-                for task_name in task_names:
-                    if not _in_task_group(sub_id, task_name, is_disease, task_disease_ids, task_control_ids):
-                        continue
-                    for run in runs:
-                        if sub_id in pd_on:  # measured 'on', but without 'run-on' in the file name
-                            run = 'on'
-                        elif not is_disease:  # controls have no run
-                            run = None
+    n_jobs = max(1, int(n_jobs or 1))
+    print(f"  Louvain allegiance (resolution={resolution}): {len(jobs)} participant/task "
+          f"combinations, {LOUVAIN_ITERATIONS} runs per gait cycle, {n_jobs} process(es)...")
+    t0 = time.perf_counter()
 
-                        kinectomes = load_kinectomes(KINECTOME_SAVE_PATH, sub_id, task_name, tracksys, run, kinematics, full, correlation_method)
+    def _store(i, result):
+        (group, sub_id, task, kinematics), (avg, n_cycles) = keys[i], result
+        status = f"{n_cycles} cycles" if avg is not None else "no kinectomes, skipped"
+        print(f"  [{i + 1}/{len(jobs)}] {group} {sub_id} {task}: {status} "
+              f"({time.perf_counter() - t0:.0f} s elapsed)", flush=True)
+        if avg is not None:
+            for direction, matrix in avg.items():
+                all_avg_allegiance[group][sub_id][task][kinematics][direction] = matrix
 
-                        if kinectomes is None:
-                            continue
-
-                        # Strip excluded markers (e.g. upper limb for dual tasks) BEFORE
-                        # community detection, so they never influence the allegiance matrices.
-                        # For full kinectomes the matrix is reduced in the expanded label
-                        # space, but all_allegiance_matrices_for_subject/build_graph expects
-                        # the reduced BASE marker list (it expands internally for 2D full
-                        # matrices), so the base list is tracked separately.
-                        exclude = EXCLUDE_MARKERS_BY_TASK.get(task_name, [])
-                        effective_marker_list = [m for m in marker_list if m not in exclude] if exclude else marker_list
-                        if exclude:
-                            reduced_kinectomes = []
-                            for k in kinectomes:
-                                k_reduced, _ = _exclude_markers_full_aware(k, marker_list, exclude, full)
-                                reduced_kinectomes.append(k_reduced)
-                            kinectomes = reduced_kinectomes
-
-                        allegiance_matrices = all_allegiance_matrices_for_subject(
-                            kinectomes, effective_marker_list, clustering_method, resolution,
-                            seed_key=(sub_id, task_name, kinematics))
-
-                        # Average allegiance matrix of this participant, per direction
-                        for direction in allegiance_matrices.keys():
-                            all_avg_allegiance[group][sub_id][task_name][kinematics][direction] = \
-                                np.mean(allegiance_matrices[direction], axis=0)
+    if n_jobs == 1:
+        for i, job in enumerate(jobs):
+            _store(i, _allegiance_job(job))
+    else:
+        with ProcessPoolExecutor(max_workers=n_jobs) as executor:
+            for i, result in enumerate(executor.map(_allegiance_job, jobs, chunksize=1)):
+                _store(i, result)
 
     return all_avg_allegiance
 
 
-def load_allegiance_matrices(diagnosis, kinematics_list, task_names, tracking_systems, runs, pd_on, base_path, marker_list, result_path, full, correlation_method, clustering_method, resolution=1.0):
+def load_allegiance_matrices(diagnosis, kinematics_list, task_names, tracking_systems, runs, pd_on, marker_list,
+                             result_path, full, correlation_method, clustering_method, resolution=1.0,
+                             matched_groups=None, n_jobs=None):
     """Load the participants' average allegiance matrices, computing them if needed.
 
     Allegiance matrices are saved in
     ``result_path/modularity/allegiance_matrices/`` together with the settings
     they were computed with, and recomputed whenever those settings change
-    (participants, tasks, excluded markers, ``LOUVAIN_ITERATIONS``,
-    ``LOUVAIN_SEED``, ...).
+    (group rosters, tasks, excluded markers, ``LOUVAIN_ITERATIONS``,
+    ``LOUVAIN_SEED``, the kinectome files of the participants, ...).
+
+    Parameters
+    ----------
+    diagnosis, kinematics_list, task_names, tracking_systems, runs, pd_on :
+        See :func:`modularity_main`.
+    marker_list : list[str]
+        Marker names (``MARKER_LIST_AFFECT``).
+    result_path : str or Path
+        Results folder.
+    full : bool
+        Full or directional kinectomes.
+    correlation_method, clustering_method : str
+        Correlation method of the kinectomes; community detection method.
+    resolution : float
+        Resolution parameter.
+    matched_groups : tuple, optional
+        Output of :func:`_matched_groups` (computed if not given).
+    n_jobs : int, optional
+        Worker processes for :func:`compute_allegiance_matrices`; default
+        ``N_JOBS``. Does not change the result (and is not part of the cache
+        settings).
 
     Returns
     -------
     dict
         ``{group: {sub_id: {task: {kinematic: {direction: matrix or None}}}}}``.
     """
-    from config import (EXCLUDE_MARKERS_BY_TASK, GRAPH_WEIGHT_OFFSET, LOUVAIN_ITERATIONS,
-                        LOUVAIN_SEED, MATCH_SUBJECTS_ACROSS_TASKS)
+    from config import (EXCLUDE_MARKERS_BY_TASK, GRAPH_WEIGHT_OFFSET, KINECTOME_SAVE_PATH,
+                        LOUVAIN_ITERATIONS, LOUVAIN_SEED, MATCH_SUBJECTS_ACROSS_TASKS, N_JOBS)
+
+    if n_jobs is None:
+        n_jobs = N_JOBS
 
     result_folder = Path(result_path) / "modularity" / "allegiance_matrices"
     result_folder.mkdir(parents=True, exist_ok=True)
@@ -427,21 +583,27 @@ def load_allegiance_matrices(diagnosis, kinematics_list, task_names, tracking_sy
     # don't overwrite each other
     avg_save_path = result_folder / f"avg_allegiance_matrices_{'full_' if full else ''}{correlation_method}_{clustering_method}_reso_{resolution}.pkl"
 
-    matched_groups = _matched_groups(diagnosis, task_names)
-    task_disease_ids, task_control_ids, _, _ = matched_groups
+    if matched_groups is None:
+        matched_groups = _matched_groups(diagnosis, task_names)
+    task_disease_ids, task_control_ids, disease_ids, control_ids = matched_groups
 
-    # Settings that change the allegiance matrices but are not in the file name
+    # Settings that change the allegiance matrices
     settings = {
-        'format': 3,
+        'format': 4,
+        'full': bool(full),
+        'correlation_method': correlation_method,
+        'clustering_method': clustering_method,
+        'resolution': resolution,
         'graph_weight_offset': GRAPH_WEIGHT_OFFSET,
         'task_names': list(task_names),
         'kinematics': list(kinematics_list),
-        'tracking_systems': list(tracking_systems),
-        'run': list(runs),
+        'tracking_system': tracking_systems[0],
+        'run': runs[0],
         'pd_on': list(pd_on),
         'match_subjects_across_tasks': MATCH_SUBJECTS_ACROSS_TASKS,
         'disease_ids': {t: list(task_disease_ids.get(t, [])) for t in task_names},
         'control_ids': {t: list(task_control_ids.get(t, [])) for t in task_names},
+        'kinectome_files': kinectome_cache_key(KINECTOME_SAVE_PATH, disease_ids + control_ids),
         'marker_list': list(marker_list),
         'excluded_markers': {t: list(EXCLUDE_MARKERS_BY_TASK.get(t, [])) for t in task_names},
         'louvain_iterations': LOUVAIN_ITERATIONS,
@@ -453,6 +615,7 @@ def load_allegiance_matrices(diagnosis, kinematics_list, task_names, tracking_sy
             saved = pickle.load(avg_file)
         saved_settings = saved.get('settings') if isinstance(saved, dict) else None
         if saved_settings == settings:
+            print(f"  Loaded saved allegiance matrices: {avg_save_path.name}")
             return saved['avg']
         if saved_settings is None:
             reason = "saved in an older format"
@@ -464,7 +627,8 @@ def load_allegiance_matrices(diagnosis, kinematics_list, task_names, tracking_sy
 
     avg_allegiance_matrices = compute_allegiance_matrices(
         diagnosis, kinematics_list, task_names, tracking_systems, runs, pd_on,
-        marker_list, full, correlation_method, clustering_method, resolution, matched_groups)
+        marker_list, full, correlation_method, clustering_method, resolution, matched_groups,
+        n_jobs=n_jobs)
 
     with open(avg_save_path, "wb") as f:
         pickle.dump({'settings': settings, 'avg': avg_allegiance_matrices}, f)
@@ -688,145 +852,74 @@ def calc_group_communities(average_group_allegiance_matrices, threshold):
 # Modularity Q
 # =============================================================================
 
-def calculate_modularity(diagnosis, kinematics_list, task_names, tracking_systems, runs, pd_on, base_path, marker_list, result_base_path, full,
-                         correlation_method, consensus_communities, resolution):
+def calculate_modularity(subject_graphs, consensus_communities, full, resolution):
     """Modularity Q of every participant for the literature communities.
 
     Q is computed (``nx.community.modularity``) on the graph of the
     participant's average kinectome, with ``CONSENSUS_COMMUNITIES`` as the
     partition (excluded markers removed).
 
+    Parameters
+    ----------
+    subject_graphs : SubjectGraphs
+        Output of :func:`load_subject_graphs`.
+    consensus_communities : list[set[str]]
+        Literature communities (``CONSENSUS_COMMUNITIES``).
+    full : bool
+        Full or directional kinectomes.
+    resolution : float
+        Resolution parameter of Q.
+
     Returns
     -------
     dict
-        ``{group: {sub_id: {task: {kinematic: {direction: Q}}}}}`` (Q rounded
-        to 2 decimals).
+        ``{group: {sub_id: {task: {kinematic: {direction: Q}}}}}`` (unrounded).
     """
-    from config import EXCLUDE_MARKERS_BY_TASK, KINECTOME_SAVE_PATH
+    modularity_scores = subject_graphs.empty_scores()
 
-    task_disease_ids, task_control_ids, disease_sub_ids, matched_control_sub_ids = _matched_groups(diagnosis, task_names)
-    disease_label = _disease_label(diagnosis)
-
-    modularity_scores = _empty_scores(diagnosis, disease_sub_ids, matched_control_sub_ids,
-                                      task_names, kinematics_list, full)
-
-    all_sub_ids = disease_sub_ids + matched_control_sub_ids
-    n_total = len(all_sub_ids)
-    print(f"  modularity_analysis: processing {n_total} subjects...")
-
-    for kinematics in kinematics_list:
-        for sub_idx, sub_id in enumerate(all_sub_ids):
-            is_disease = sub_id in disease_sub_ids
-            group = disease_label if is_disease else "Control"
-            print(f"  [{sub_idx+1}/{n_total}] {sub_id} ({group})", flush=True)
-
-            for tracksys in tracking_systems:
-                for task_name in task_names:
-                    if not _in_task_group(sub_id, task_name, is_disease, task_disease_ids, task_control_ids):
-                        continue
-                    for run in runs:
-                        if sub_id in pd_on:
-                            run = 'on'
-                        elif not is_disease:
-                            run = None
-
-                        kinectomes = load_kinectomes(KINECTOME_SAVE_PATH, sub_id, task_name, tracksys, run, kinematics, full, correlation_method)
-
-                        if kinectomes is None:
-                            print(f"    No kinectomes for {sub_id}/{task_name}. Skipping.")
-                            continue
-
-                        # Average kinectome (across gait cycles)
-                        avg_kinectomes = np.mean(kinectomes, axis=0)
-
-                        # Apply marker exclusion + build graphs (full/directional uniform)
-                        exclude = EXCLUDE_MARKERS_BY_TASK.get(task_name, [])
-                        graphs, effective_marker_list, _node_labels = _reduce_and_build_graphs(
-                            avg_kinectomes, marker_list, exclude, full
-                        )
-
-                        # Consensus communities relabelled to match the graph nodes
-                        graph_consensus = _consensus_for_graph(consensus_communities, full, exclude, _node_labels)
-
-                        # Modularity per direction
-                        modularity_per_subject = []
-                        for G in graphs:
-                            modularity_per_dir = nx.community.modularity(G, graph_consensus, weight='weight', resolution=resolution)
-                            modularity_per_subject.append(np.round(modularity_per_dir, 2))
-
-                        directions = _direction_labels_for_graphs(graphs)
-                        for i, direction in enumerate(directions):
-                            modularity_scores[group][sub_id][task_name][kinematics][direction] = modularity_per_subject[i]
+    for (group, sub_id, task, kinematics), (graphs, node_labels, exclude) in subject_graphs.items():
+        # Consensus communities relabelled to match the graph nodes
+        graph_consensus = _consensus_for_graph(consensus_communities, full, exclude, node_labels)
+        for direction, G in zip(_direction_labels_for_graphs(graphs), graphs):
+            modularity_scores[group][sub_id][task][kinematics][direction] = nx.community.modularity(
+                G, graph_consensus, weight='weight', resolution=resolution)
 
     return modularity_scores
 
 
-def calc_modularity_per_subject(subject_communities, marker_list, diagnosis, kinematics_list, task_names, base_path, tracking_systems, runs, pd_on, full, correlation_method, resolution):
+def calc_modularity_per_subject(subject_graphs, subject_communities, resolution):
     """Modularity Q of every participant for their own communities.
 
     The partition is the participant's own community structure
-    (:func:`calc_subject_communities`: Louvain allegiance, thresholded).
+    (:func:`calc_subject_communities`: Louvain allegiance, thresholded), on
+    the graph of their average kinectome.
+
+    Parameters
+    ----------
+    subject_graphs : SubjectGraphs
+        Output of :func:`load_subject_graphs`.
+    subject_communities : dict
+        Output of :func:`calc_subject_communities` (communities as row indices).
+    resolution : float
+        Resolution parameter of Q.
 
     Returns
     -------
     dict
-        ``{group: {sub_id: {task: {kinematic: {direction: Q}}}}}`` (Q rounded
-        to 2 decimals).
+        ``{group: {sub_id: {task: {kinematic: {direction: Q}}}}}`` (unrounded).
     """
-    from config import EXCLUDE_MARKERS_BY_TASK, KINECTOME_SAVE_PATH
+    modularity_subject_scores = subject_graphs.empty_scores()
 
-    task_disease_ids, task_control_ids, disease_sub_ids, matched_control_sub_ids = _matched_groups(diagnosis, task_names)
-    disease_label = _disease_label(diagnosis)
-
-    modularity_subject_scores = _empty_scores(diagnosis, disease_sub_ids, matched_control_sub_ids,
-                                              task_names, kinematics_list, full)
-
-    all_sub_ids = disease_sub_ids + matched_control_sub_ids
-    n_total = len(all_sub_ids)
-    print(f"  modularity_analysis: processing {n_total} subjects...")
-
-    for kinematics in kinematics_list:
-        for sub_idx, sub_id in enumerate(all_sub_ids):
-            is_disease = sub_id in disease_sub_ids
-            group = disease_label if is_disease else "Control"
-            print(f"  [{sub_idx+1}/{n_total}] {sub_id} ({group})", flush=True)
-
-            for tracksys in tracking_systems:
-                for task_name in task_names:
-                    if not _in_task_group(sub_id, task_name, is_disease, task_disease_ids, task_control_ids):
-                        continue
-                    for run in runs:
-                        if sub_id in pd_on:
-                            run = 'on'
-                        elif not is_disease:
-                            run = None
-
-                        kinectomes = load_kinectomes(KINECTOME_SAVE_PATH, sub_id, task_name, tracksys, run, kinematics, full, correlation_method)
-
-                        if kinectomes is None:
-                            print(f"    No kinectomes for {sub_id}/{task_name}. Skipping.")
-                            continue
-
-                        # Average kinectome (across gait cycles)
-                        avg_kinectomes = np.mean(kinectomes, axis=0)
-
-                        # Strip excluded markers + build graphs (full/directional uniform).
-                        # node_labels are the graph-node names, used to map the community
-                        # indices back to node names.
-                        exclude = EXCLUDE_MARKERS_BY_TASK.get(task_name, [])
-                        graphs, effective_marker_list, node_labels = _reduce_and_build_graphs(
-                            avg_kinectomes, marker_list, exclude, full
-                        )
-
-                        for i, direction in enumerate(subject_communities[group][sub_id][task_name][kinematics].keys()):
-                            G = graphs[i]
-                            subject_community_structure = subject_communities[group][sub_id][task_name][kinematics][direction]
-
-                            # Participant's community structure with node names
-                            mapped_structure = [{node_labels[idx] for idx in community} for community in subject_community_structure]
-
-                            subject_modularity = np.round(nx.community.modularity(G, mapped_structure, weight='weight', resolution=resolution), 2)
-                            modularity_subject_scores[group][sub_id][task_name][kinematics][direction] = subject_modularity
+    for (group, sub_id, task, kinematics), (graphs, node_labels, _exclude) in subject_graphs.items():
+        own = subject_communities.get(group, {}).get(sub_id, {}).get(task, {}).get(kinematics, {})
+        for direction, G in zip(_direction_labels_for_graphs(graphs), graphs):
+            structure = own.get(direction)
+            if not structure:
+                continue
+            # Participant's community structure with node names
+            mapped_structure = [{node_labels[idx] for idx in community} for community in structure]
+            modularity_subject_scores[group][sub_id][task][kinematics][direction] = nx.community.modularity(
+                G, mapped_structure, weight='weight', resolution=resolution)
 
     return modularity_subject_scores
 
@@ -882,7 +975,7 @@ def plot_modularity_vs_resolution(q_by_resolution, task_names, kinematics_list, 
 
             for ax, direction in zip(axes, directions):
                 for group in groups:
-                    color = 'tab:blue' if group == 'Control' else 'tab:red'
+                    color = 'tab:blue' if group == CONTROL_GROUP else 'tab:red'
                     xs, means, sems = [], [], []
                     for resolution in resolutions:
                         vals = []
@@ -955,7 +1048,7 @@ def save_modularity_scores(q_by_resolution, result_base_path, label):
 # =============================================================================
 
 def calculate_intra_community_strength_per_community(G, communities):
-    """Mean edge weight within each community.
+    """Mean edge weight (r + ``GRAPH_WEIGHT_OFFSET``) within each community.
 
     Parameters
     ----------
@@ -980,7 +1073,7 @@ def calculate_intra_community_strength_per_community(G, communities):
 
     for edge in G.edges(data=True):
         node1, node2, data = edge
-        weight = abs(data['weight'])  # Use absolute correlation strength
+        weight = data['weight']  # r + GRAPH_WEIGHT_OFFSET (never negative)
 
         comm1 = node_to_community.get(node1, -1)
         comm2 = node_to_community.get(node2, -1)
@@ -1000,68 +1093,37 @@ def calculate_intra_community_strength_per_community(G, communities):
     return community_strengths
 
 
-def calculate_community_strength_metrics(diagnosis, kinematics_list, task_names, tracking_systems, runs, pd_on, base_path, marker_list, result_base_path, full,
-                                         correlation_method, consensus_communities, resolution):
+def calculate_community_strength_metrics(subject_graphs, consensus_communities, full):
     """Intra-community strength of every participant for the literature communities.
 
     Every participant is scored against the same partition,
     ``CONSENSUS_COMMUNITIES`` (excluded markers removed), on the graph of
     their average kinectome. Because the partition is fixed, the values do
-    not depend on ``resolution``.
+    not depend on the resolution (computed once).
+
+    Parameters
+    ----------
+    subject_graphs : SubjectGraphs
+        Output of :func:`load_subject_graphs`.
+    consensus_communities : list[set[str]]
+        Literature communities (``CONSENSUS_COMMUNITIES``).
+    full : bool
+        Full or directional kinectomes.
 
     Returns
     -------
     dict
         ``{'intra_community_strength': {group: {sub_id: {task: {kinematic:
-        {direction: [strength per community]}}}}}}``.
+        {direction: [strength per community]}}}}}}`` (rounded to 4 decimals).
     """
-    from config import EXCLUDE_MARKERS_BY_TASK, KINECTOME_SAVE_PATH
+    metrics = {'intra_community_strength': subject_graphs.empty_scores()}
 
-    task_disease_ids, task_control_ids, disease_sub_ids, matched_control_sub_ids = _matched_groups(diagnosis, task_names)
-    disease_label = _disease_label(diagnosis)
-
-    metrics = {'intra_community_strength': _empty_scores(diagnosis, disease_sub_ids, matched_control_sub_ids,
-                                                         task_names, kinematics_list, full)}
-
-    _csm_ids = disease_sub_ids + matched_control_sub_ids
-    print(f"  calculate_community_strength_metrics: processing {len(_csm_ids)} subjects...")
-    for kinematics in kinematics_list:
-        for _csm_idx, sub_id in enumerate(_csm_ids):
-            is_disease = sub_id in disease_sub_ids
-            group = disease_label if is_disease else "Control"
-            print(f"  [{_csm_idx+1}/{len(_csm_ids)}] {sub_id} ({group})", flush=True)
-
-            for tracksys in tracking_systems:
-                for task_name in task_names:
-                    if not _in_task_group(sub_id, task_name, is_disease, task_disease_ids, task_control_ids):
-                        continue
-                    for run in runs:
-                        if sub_id in pd_on:
-                            run = 'on'
-                        elif not is_disease:
-                            run = None
-
-                        kinectomes = load_kinectomes(KINECTOME_SAVE_PATH, sub_id, task_name, tracksys, run, kinematics, full, correlation_method)
-
-                        if kinectomes is None:
-                            continue
-
-                        # Average kinectome (across gait cycles)
-                        avg_kinectomes = np.mean(kinectomes, axis=0)
-
-                        # Strip excluded markers + build graphs (full/directional uniform)
-                        exclude = EXCLUDE_MARKERS_BY_TASK.get(task_name, [])
-                        graphs, effective_marker_list, _node_labels = _reduce_and_build_graphs(
-                            avg_kinectomes, marker_list, exclude, full
-                        )
-
-                        # Consensus communities relabelled to match the graph nodes
-                        graph_consensus = _consensus_for_graph(consensus_communities, full, exclude, _node_labels)
-
-                        directions = _direction_labels_for_graphs(graphs)
-                        for i, direction in enumerate(directions):
-                            intra_strength = calculate_intra_community_strength_per_community(graphs[i], graph_consensus)
-                            metrics['intra_community_strength'][group][sub_id][task_name][kinematics][direction] = np.round(intra_strength, 4)
+    for (group, sub_id, task, kinematics), (graphs, node_labels, exclude) in subject_graphs.items():
+        # Consensus communities relabelled to match the graph nodes
+        graph_consensus = _consensus_for_graph(consensus_communities, full, exclude, node_labels)
+        for direction, G in zip(_direction_labels_for_graphs(graphs), graphs):
+            intra_strength = calculate_intra_community_strength_per_community(G, graph_consensus)
+            metrics['intra_community_strength'][group][sub_id][task][kinematics][direction] = np.round(intra_strength, 4)
 
     return metrics
 
@@ -1129,52 +1191,59 @@ def align_communities_across_groups(reference_communities, other_communities):
     return aligned_reference, aligned_other, valid_mask
 
 
-def calculate_community_strength_metrics_own(diagnosis, kinematics_list, task_names, tracking_systems, runs, pd_on, base_path, marker_list, result_base_path, full,
-                                             correlation_method, group_communities, resolution):
+def calculate_community_strength_metrics_own(subject_graphs, group_communities, diagnosis, task_names,
+                                             kinematics_list, full):
     """Intra-community strength of every participant for their group's own communities.
 
     Each participant is scored against their OWN group's communities
-    (:func:`calc_group_communities` at this resolution), so the values depend
-    on ``resolution``.
+    (:func:`calc_group_communities` at one resolution), so the values depend
+    on the resolution.
 
     The two groups' communities are detected independently, so "community 0"
     is not automatically the same set of markers in both. Before scoring, the
     clinical group's communities are aligned to the controls' by best Jaccard
     match (:func:`align_communities_across_groups`); a community without a
-    counterpart in the other group is left out of the comparison.
+    counterpart in the other group is left out. Matched pairs in which either
+    community is a singleton are kept here but not tested
+    (:func:`perform_statistical_tests` with ``community_sizes``).
+
+    Parameters
+    ----------
+    subject_graphs : SubjectGraphs
+        Output of :func:`load_subject_graphs`.
+    group_communities : dict
+        Output of :func:`calc_group_communities` (communities as row indices).
+    diagnosis : list[str]
+        Diagnosis column name(s) defining the clinical group.
+    task_names, kinematics_list : list[str]
+        Tasks and kinematic signals.
+    full : bool
+        Full or directional kinectomes.
 
     Returns
     -------
     metrics : dict
         ``{'intra_community_strength': {group: {sub_id: {task: {kinematic:
-        {direction: [strength per community]}}}}}}``.
+        {direction: [strength per community]}}}}}}`` (rounded to 4 decimals).
     community_sizes : dict
         ``{task: {direction: [(control_size, disease_size), ...]}}`` of the
-        matched communities.
+        matched communities, in the order of the strength lists.
     """
-    from config import EXCLUDE_MARKERS_BY_TASK, KINECTOME_SAVE_PATH
-
-    task_disease_ids, task_control_ids, disease_sub_ids, matched_control_sub_ids = _matched_groups(diagnosis, task_names)
-
-    # Align each group's independently detected communities to the controls'
-    # ordering (controls are the reference; sorted largest-first)
-    disease_group_label = _disease_label(diagnosis)
-    aligned_group_communities = {"Control": {}, disease_group_label: {}}
-    # (control_size, disease_size) per matched community, so the plot can mark
-    # genuine singletons (strength 0 by definition)
+    disease_group_label = clinical_group_name(diagnosis)
+    aligned_group_communities = {CONTROL_GROUP: {}, disease_group_label: {}}
     community_sizes = {}
     for task in task_names:
-        aligned_group_communities["Control"][task] = {}
+        aligned_group_communities[CONTROL_GROUP][task] = {}
         aligned_group_communities[disease_group_label][task] = {}
         community_sizes[task] = {}
         for kinematics in kinematics_list:
-            aligned_group_communities["Control"][task][kinematics] = {}
+            aligned_group_communities[CONTROL_GROUP][task][kinematics] = {}
             aligned_group_communities[disease_group_label][task][kinematics] = {}
-            for direction in (['full'] if full else ["AP", "ML", "V"]):
-                control_comms = group_communities.get("Control", {}).get(task, {}).get(kinematics, {}).get(direction)
+            for direction in (['full'] if full else list(_DIRS3)):
+                control_comms = group_communities.get(CONTROL_GROUP, {}).get(task, {}).get(kinematics, {}).get(direction)
                 disease_comms = group_communities.get(disease_group_label, {}).get(task, {}).get(kinematics, {}).get(direction)
                 if not control_comms or not disease_comms:
-                    aligned_group_communities["Control"][task][kinematics][direction] = control_comms
+                    aligned_group_communities[CONTROL_GROUP][task][kinematics][direction] = control_comms
                     aligned_group_communities[disease_group_label][task][kinematics][direction] = disease_comms
                     continue
                 aligned_ref, aligned_dis, valid_mask = align_communities_across_groups(control_comms, disease_comms)
@@ -1186,58 +1255,24 @@ def calculate_community_strength_metrics_own(diagnosis, kinematics_list, task_na
                           f"with no counterpart in the other group (one-sided match)")
                 kept_ref = [c for c, v in zip(aligned_ref, valid_mask) if v]
                 kept_dis = [c for c, v in zip(aligned_dis, valid_mask) if v]
-                aligned_group_communities["Control"][task][kinematics][direction] = kept_ref
+                aligned_group_communities[CONTROL_GROUP][task][kinematics][direction] = kept_ref
                 aligned_group_communities[disease_group_label][task][kinematics][direction] = kept_dis
-                # Keyed by direction only (one kinematic signal in practice),
-                # matching the subplots of create_community_strength_plot
+                # Keyed by direction only (one kinematic signal), matching the
+                # subplots of create_community_strength_plot
                 community_sizes[task][direction] = [(len(r), len(d)) for r, d in zip(kept_ref, kept_dis)]
 
-    metrics = {'intra_community_strength': _empty_scores(diagnosis, disease_sub_ids, matched_control_sub_ids,
-                                                         task_names, kinematics_list, full)}
+    metrics = {'intra_community_strength': subject_graphs.empty_scores()}
 
-    _csm_ids = disease_sub_ids + matched_control_sub_ids
-    print(f"  calculate_community_strength_metrics_own: processing {len(_csm_ids)} subjects...")
-    for kinematics in kinematics_list:
-        for _csm_idx, sub_id in enumerate(_csm_ids):
-            is_disease = sub_id in disease_sub_ids
-            group = disease_group_label if is_disease else "Control"
-            print(f"  [{_csm_idx+1}/{len(_csm_ids)}] {sub_id} ({group})", flush=True)
-
-            for tracksys in tracking_systems:
-                for task_name in task_names:
-                    if not _in_task_group(sub_id, task_name, is_disease, task_disease_ids, task_control_ids):
-                        continue
-                    for run in runs:
-                        if sub_id in pd_on:
-                            run = 'on'
-                        elif not is_disease:
-                            run = None
-
-                        kinectomes = load_kinectomes(KINECTOME_SAVE_PATH, sub_id, task_name, tracksys, run, kinematics, full, correlation_method)
-
-                        if kinectomes is None:
-                            continue
-
-                        # Average kinectome (across gait cycles)
-                        avg_kinectomes = np.mean(kinectomes, axis=0)
-
-                        # Strip excluded markers + build graphs (full/directional uniform)
-                        exclude = EXCLUDE_MARKERS_BY_TASK.get(task_name, [])
-                        graphs, effective_marker_list, node_labels = _reduce_and_build_graphs(
-                            avg_kinectomes, marker_list, exclude, full
-                        )
-
-                        # Score against this participant's group communities
-                        # (indices into node_labels -> node names)
-                        directions = _direction_labels_for_graphs(graphs)
-                        for i, direction in enumerate(directions):
-                            own_structure = aligned_group_communities.get(group, {}).get(task_name, {}).get(kinematics, {}).get(direction)
-                            if not own_structure:
-                                continue
-                            own_communities = [{node_labels[idx] for idx in community} for community in own_structure]
-
-                            intra_strength = calculate_intra_community_strength_per_community(graphs[i], own_communities)
-                            metrics['intra_community_strength'][group][sub_id][task_name][kinematics][direction] = np.round(intra_strength, 4)
+    for (group, sub_id, task, kinematics), (graphs, node_labels, _exclude) in subject_graphs.items():
+        # Score against this participant's group communities
+        # (indices into node_labels -> node names)
+        for direction, G in zip(_direction_labels_for_graphs(graphs), graphs):
+            own_structure = aligned_group_communities.get(group, {}).get(task, {}).get(kinematics, {}).get(direction)
+            if not own_structure:
+                continue
+            own_communities = [{node_labels[idx] for idx in community} for community in own_structure]
+            intra_strength = calculate_intra_community_strength_per_community(G, own_communities)
+            metrics['intra_community_strength'][group][sub_id][task][kinematics][direction] = np.round(intra_strength, 4)
 
     return metrics, community_sizes
 
@@ -1252,6 +1287,89 @@ def _correct(p_values, correction_method):
         return [p < 0.05 for p in p_values], list(p_values)
     rejected, p_corrected, _, _ = multipletests(p_values, alpha=0.05, method=correction_method)
     return rejected, p_corrected
+
+
+def _community_number(community):
+    """Number of a community label (``'Community_12'`` -> 12), for natural sorting."""
+    return int(str(community).rsplit('_', 1)[-1])
+
+
+def _single_kinematic(df):
+    """Raise if the long DataFrame holds more than one kinematic signal (the
+    test results are keyed by task, direction and community only)."""
+    if 'kinematics' in df.columns and df['kinematics'].nunique() > 1:
+        raise ValueError(f"Group comparison of communities expects one kinematic signal, "
+                         f"got {sorted(df['kinematics'].unique())}.")
+
+
+def _compare_community(group1_data, group2_data, group1, group2, remove_outliers, outlier_k, sizes=None):
+    """Mann-Whitney U test of one community between the two groups.
+
+    Not tested (``test_status`` explains why; p-values NaN), and therefore
+    kept out of the correction family: a matched community pair in which
+    either community is a singleton (``sizes`` contains 1; its strength is 0
+    by definition, so the test would only reflect community size), and
+    communities whose values are all identical in both groups (e.g. all zero).
+
+    Returns
+    -------
+    dict or None
+        Result (None if a group has no values after outlier removal).
+    """
+    n_out1 = n_out2 = 0
+    if remove_outliers:
+        keep1, keep2 = iqr_keep_mask(group1_data, outlier_k), iqr_keep_mask(group2_data, outlier_k)
+        n_out1, n_out2 = int((~keep1).sum()), int((~keep2).sum())
+        group1_data, group2_data = group1_data[keep1], group2_data[keep2]
+
+    if len(group1_data) == 0 or len(group2_data) == 0:
+        return None
+
+    status = 'tested'
+    if sizes is not None and min(sizes) == 1:
+        status = 'not tested (singleton)'
+    elif np.ptp(np.concatenate([group1_data, group2_data])) == 0:
+        status = 'not tested (all values equal)'
+
+    statistic = p_value = cohens_d = np.nan
+    if status == 'tested':
+        try:
+            statistic, p_value = stats.mannwhitneyu(group1_data, group2_data, alternative='two-sided')
+        except ValueError as e:
+            status = f'not tested ({e})'
+        else:
+            # Effect size (Cohen's d, pooled SD)
+            pooled_std = np.sqrt((np.var(group1_data) + np.var(group2_data)) / 2)
+            cohens_d = (np.mean(group1_data) - np.mean(group2_data)) / pooled_std if pooled_std > 0 else 0
+
+    return {
+        'test_status': status,
+        'statistic': statistic,
+        'p_value': p_value,
+        'p_corrected': np.nan,
+        'significant': False,
+        f'{group1}_mean': np.mean(group1_data),
+        f'{group1}_std': np.std(group1_data),
+        f'{group1}_n': len(group1_data),
+        f'{group2}_mean': np.mean(group2_data),
+        f'{group2}_std': np.std(group2_data),
+        f'{group2}_n': len(group2_data),
+        f'{group1}_n_outliers': n_out1,
+        f'{group2}_n_outliers': n_out2,
+        'cohens_d': cohens_d,
+        'groups': (group1, group2),
+    }
+
+
+def _apply_correction(results, keys, correction_method):
+    """Correct the p-values of the TESTED results among ``keys`` (one family)."""
+    tested = [k for k in keys if results[k]['test_status'] == 'tested']
+    if not tested:
+        return
+    rejected, p_corrected = _correct([results[k]['p_value'] for k in tested], correction_method)
+    for k, p_corr, is_significant in zip(tested, p_corrected, rejected):
+        results[k]['p_corrected'] = p_corr
+        results[k]['significant'] = bool(is_significant)
 
 
 def stats_to_csv(stats_results, save_path, correction_method, **extra_columns):
@@ -1289,15 +1407,17 @@ def analyze_community_strength_data(metrics_dict, resolution, save_path=None, co
     ----------
     metrics_dict : dict
         ``{group: {subject: {task: {kinematics: {direction: [strength per community]}}}}}``.
-    resolution : float
-        Resolution parameter (for titles and the CSV).
+    resolution : float or None
+        Resolution parameter (for titles and the CSV); None for results that
+        do not depend on the resolution (literature communities).
     save_path : str or Path, optional
         Figure path; the test results are saved next to it as ``.csv``.
     correction_method : str
         Multiple-comparison correction (``MODULARITY_CORRECTION_METHOD``).
     community_sizes : dict, optional
         ``{task: {direction: [(control_size, disease_size), ...]}}`` (own
-        communities only); marks genuine singletons in the plot.
+        communities only); pairs with a singleton are not tested and are
+        marked in the plot.
 
     Returns
     -------
@@ -1309,11 +1429,14 @@ def analyze_community_strength_data(metrics_dict, resolution, save_path=None, co
     from config import OUTLIER_IQR_K, REMOVE_OUTLIERS
 
     df = convert_to_dataframe(metrics_dict)
-    stats_results = perform_statistical_tests(df, correction_method, REMOVE_OUTLIERS, OUTLIER_IQR_K)
+    stats_results = perform_statistical_tests(df, correction_method, REMOVE_OUTLIERS, OUTLIER_IQR_K,
+                                              community_sizes=community_sizes)
     create_community_strength_plot(df, stats_results, resolution, save_path, community_sizes)
     if save_path:
-        stats_to_csv(stats_results, Path(save_path).with_suffix('.csv'), correction_method,
-                     resolution=resolution)
+        extra = {'resolution': resolution} if resolution is not None else {}
+        if not df.empty:
+            extra['kinematics'] = df['kinematics'].iloc[0]
+        stats_to_csv(stats_results, Path(save_path).with_suffix('.csv'), correction_method, **extra)
     return df, stats_results
 
 
@@ -1346,240 +1469,186 @@ def convert_to_dataframe(metrics_dict):
     return pd.DataFrame(data_rows)
 
 
-def perform_statistical_tests(df, correction_method='fdr_bh', remove_outliers=True, outlier_k=1.5):
+def perform_statistical_tests(df, correction_method='fdr_bh', remove_outliers=True, outlier_k=1.5,
+                              community_sizes=None):
     """Mann-Whitney U test between the groups for each task, direction and community.
 
     Outliers are removed within each group first (``remove_outliers``,
-    ``outlier_k``). The p-values of all tests are corrected together
-    (``correction_method``: any ``statsmodels`` ``multipletests`` method, or
-    ``'none'``). Effect size: Cohen's d (pooled SD).
+    ``outlier_k``). The p-values of all TESTED comparisons are corrected
+    together (``correction_method``: any ``statsmodels`` ``multipletests``
+    method, or ``'none'``). Not tested, and not part of the correction
+    family: matched community pairs with a singleton (``community_sizes``)
+    and communities whose values are identical in both groups (e.g. all
+    zero); see :func:`_compare_community`. Effect size: Cohen's d (pooled SD).
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Output of :func:`convert_to_dataframe` (one kinematic signal).
+    correction_method : str
+        Multiple-comparison correction.
+    remove_outliers : bool
+        Remove outliers within each group (IQR rule).
+    outlier_k : float
+        IQR multiplier.
+    community_sizes : dict, optional
+        ``{task: {direction: [(control_size, disease_size), ...]}}``, indexed
+        by ``community_idx``.
 
     Returns
     -------
     dict
-        ``{task: {direction: {community: {'statistic', 'p_value',
-        'p_corrected', 'significant', group means/SDs/n, 'cohens_d'}}}}``.
+        ``{task: {direction: {community: {'test_status', 'statistic',
+        'p_value', 'p_corrected', 'significant', group means/SDs/n,
+        'cohens_d'}}}}``.
     """
-    
     if df.empty:
         return {}
-    
-    # Get unique conditions
-    tasks = df['task'].unique()
-    directions = df['direction'].unique()
-    communities = df['community'].unique()
+    _single_kinematic(df)
+
     groups = df['group'].unique()
-    
     if len(groups) != 2:
         print(f"Warning: Expected 2 groups, found {len(groups)}: {groups}")
         return {}
-    
     group1, group2 = groups
-    
+
     results = {}
-    all_p_values = []
-    comparison_info = []
-    
-    for task in tasks:
+    flat = {}
+    for task in df['task'].unique():
         results[task] = {}
-        for direction in directions:
+        for direction in df['direction'].unique():
             results[task][direction] = {}
-            for community in communities:
-                # Filter data for this specific condition
-                mask = (df['task'] == task) & (df['direction'] == direction) & (df['community'] == community)
-                condition_data = df[mask]
-                
-                if condition_data.empty:
+            cond = df[(df['task'] == task) & (df['direction'] == direction)]
+            for community in sorted(cond['community'].unique(), key=_community_number):
+                condition_data = cond[cond['community'] == community]
+                sizes = None
+                if community_sizes is not None:
+                    sizes_for_dir = community_sizes.get(task, {}).get(direction, [])
+                    idx = _community_number(community) - 1
+                    if 0 <= idx < len(sizes_for_dir):
+                        sizes = sizes_for_dir[idx]
+                result = _compare_community(
+                    condition_data[condition_data['group'] == group1]['strength'].values,
+                    condition_data[condition_data['group'] == group2]['strength'].values,
+                    group1, group2, remove_outliers, outlier_k, sizes)
+                if result is None:
                     continue
-                
-                # Split by group
-                group1_data = condition_data[condition_data['group'] == group1]['strength'].values
-                group2_data = condition_data[condition_data['group'] == group2]['strength'].values
+                results[task][direction][community] = result
+                flat[(task, direction, community)] = result
 
-                # Outliers within each group
-                n_out1 = n_out2 = 0
-                if remove_outliers:
-                    keep1, keep2 = iqr_keep_mask(group1_data, outlier_k), iqr_keep_mask(group2_data, outlier_k)
-                    n_out1, n_out2 = int((~keep1).sum()), int((~keep2).sum())
-                    group1_data, group2_data = group1_data[keep1], group2_data[keep2]
-
-                if len(group1_data) > 0 and len(group2_data) > 0:
-                    # Perform Mann-Whitney U test
-                    try:
-                        statistic, p_value = stats.mannwhitneyu(
-                            group1_data, group2_data, alternative='two-sided'
-                        )
-                        
-                        # Calculate effect size (Cohen's d approximation)
-                        pooled_std = np.sqrt((np.var(group1_data) + np.var(group2_data)) / 2)
-                        if pooled_std > 0:
-                            cohens_d = (np.mean(group1_data) - np.mean(group2_data)) / pooled_std
-                        else:
-                            cohens_d = 0
-                        
-                        results[task][direction][community] = {
-                            'statistic': statistic,
-                            'p_value': p_value,
-                            f'{group1}_mean': np.mean(group1_data),
-                            f'{group1}_std': np.std(group1_data),
-                            f'{group1}_n': len(group1_data),
-                            f'{group2}_mean': np.mean(group2_data),
-                            f'{group2}_std': np.std(group2_data),
-                            f'{group2}_n': len(group2_data),
-                            f'{group1}_n_outliers': n_out1,
-                            f'{group2}_n_outliers': n_out2,
-                            'cohens_d': cohens_d,
-                            'groups': (group1, group2)
-                        }
-                        
-                        all_p_values.append(p_value)
-                        comparison_info.append({
-                            'task': task,
-                            'direction': direction,
-                            'community': community
-                        })
-                        
-                    except Exception as e:
-                        print(f"Statistical test failed for {task}-{direction}-{community}: {e}")
-    
-    # Multiple comparison correction
-    if all_p_values:
-        rejected, p_corrected = _correct(all_p_values, correction_method)
-        
-        # Update results with corrected p-values
-        for i, (p_corr, is_significant) in enumerate(zip(p_corrected, rejected)):
-            info = comparison_info[i]
-            task, direction, community = info['task'], info['direction'], info['community']
-            results[task][direction][community]['p_corrected'] = p_corr
-            results[task][direction][community]['significant'] = is_significant
-    
+    # One correction family: all tested comparisons
+    _apply_correction(flat, list(flat), correction_method)
     return results
 
-def create_community_strength_plot(df, stats_results, resolution, save_path=None, community_sizes=None):
-    """Create the community strength visualization.
 
-    community_sizes, if given: {task: {direction: [(control_size, disease_size), ...]}}
-    indexed by the same 0-based community_idx stored in df — used to label a
-    community's x-tick when one side is a genuine singleton (size 1), so a 0
-    value there reads as "mathematically expected" rather than "unexplained".
+def create_community_strength_plot(df, stats_results, resolution, save_path=None, community_sizes=None):
+    """Box plots of intra-community strength per task, direction, community and group.
+
+    Communities are labelled ``C<n>``, the same number as ``Community_<n>``
+    in the CSV. Communities whose values are all 0 (no intra-community edges)
+    are left out of the plot; untested communities are marked "n.t.".
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Output of :func:`convert_to_dataframe`.
+    stats_results : dict
+        Output of :func:`perform_statistical_tests`.
+    resolution : float or None
+        For the title (None: literature communities, independent of the
+        resolution).
+    save_path : str or Path, optional
+        Figure file.
+    community_sizes : dict, optional
+        ``{task: {direction: [(control_size, disease_size), ...]}}`` indexed
+        by ``community_idx``; marks singleton sides in the x-tick labels.
     """
-    
     if df.empty:
         print("No data to plot")
         return None
-    
-    # Get unique values
+
     tasks = sorted(df['task'].unique())
     directions = ['full', 'AP', 'ML', 'V']  # Fixed order (full for full kinectomes)
     groups = sorted(df['group'].unique())
-    
-    # Filter directions that exist in data
+    clinical_groups = [g for g in groups if g != CONTROL_GROUP]
+    clinical_label = clinical_groups[0] if clinical_groups else ''
+
     existing_directions = [d for d in directions if d in df['direction'].unique()]
-    
     if len(existing_directions) == 0:
         print("No valid directions found in data")
         return None
-    
-    # Create figure
-    fig, axes = plt.subplots(len(tasks), len(existing_directions), 
-                            figsize=(5 * len(existing_directions), 4 * len(tasks)),
-                            squeeze=False)
-    # squeeze=False guarantees axes is always a 2D array (handles single
-    # task/direction, e.g. the single 'full' direction case).
-    
-    # Color scheme
+
+    fig, axes = plt.subplots(len(tasks), len(existing_directions),
+                             figsize=(5 * len(existing_directions), 4 * len(tasks)),
+                             squeeze=False)
     group_colors = _group_colors(groups)
-    
-    fig.suptitle(f'Intra-Community Strength Analysis (Resolution = {resolution})', 
-                 fontsize=16, fontweight='bold')
-    
+
+    title = (f'Intra-Community Strength Analysis (Resolution = {resolution})' if resolution is not None
+             else 'Intra-Community Strength Analysis (literature communities)')
+    fig.suptitle(title, fontsize=16, fontweight='bold')
+
     for task_idx, task in enumerate(tasks):
         for dir_idx, direction in enumerate(existing_directions):
             ax = axes[task_idx, dir_idx]
-            
-            # Filter data for this subplot
             subset = df[(df['task'] == task) & (df['direction'] == direction)]
-            
+
             if subset.empty:
                 ax.text(0.5, 0.5, 'No Data', ha='center', va='center', transform=ax.transAxes)
                 ax.set_title(f'{task} - {direction}')
                 continue
-            
-            # Filter out communities where every value (both groups) is exactly 0.
-            # These are singleton communities (a single marker on its own) — they
-            # have no possible intra-community edges, so their "strength" is always
-            # trivially 0 for every subject. That's mathematically correct, not
-            # missing data, but it clutters the plot with an uninformative flat box.
-            _all_communities = sorted(subset['community'].unique())
-            _informative_communities = [
+
+            # Leave out communities where every value (both groups) is exactly 0:
+            # they have no intra-community edges (singletons), so their
+            # strength is trivially 0.
+            _all_communities = sorted(subset['community'].unique(), key=_community_number)
+            communities = [
                 c for c in _all_communities
                 if not np.allclose(subset[subset['community'] == c]['strength'].values, 0)
             ]
-            n_dropped = len(_all_communities) - len(_informative_communities)
-            subset = subset[subset['community'].isin(_informative_communities)]
+            n_dropped = len(_all_communities) - len(communities)
+            subset = subset[subset['community'].isin(communities)]
 
             if subset.empty:
                 ax.text(0.5, 0.5, 'All communities are singletons\n(no intra-community edges)',
-                       ha='center', va='center', transform=ax.transAxes)
+                        ha='center', va='center', transform=ax.transAxes)
                 ax.set_title(f'{task} - {direction}')
                 continue
 
-            # Create boxplot
-            communities = sorted(subset['community'].unique())
-            positions = []
-            data_for_box = []
-            colors_for_box = []
-            
-            pos_offset = 0
-            for comm_idx, community in enumerate(communities):
+            positions, data_for_box, colors_for_box = [], [], []
+            for comm_pos, community in enumerate(communities):
                 for group_idx, group in enumerate(groups):
-                    group_data = subset[(subset['community'] == community) & 
-                                      (subset['group'] == group)]['strength'].values
-                    
+                    group_data = subset[(subset['community'] == community) &
+                                        (subset['group'] == group)]['strength'].values
                     if len(group_data) > 0:
                         data_for_box.append(group_data)
-                        positions.append(pos_offset + group_idx * 0.4)
+                        positions.append(comm_pos * 1.2 + group_idx * 0.4)
                         colors_for_box.append(group_colors.get(group, f'C{group_idx}'))
-                
-                pos_offset += 1.2  # Space between communities
-            
+
             if data_for_box:
                 bp = ax.boxplot(data_for_box, positions=positions, patch_artist=True,
-                               widths=0.3, showfliers=True)
-                
-                # Color the boxes
+                                widths=0.3, showfliers=True)
                 for patch, color in zip(bp['boxes'], colors_for_box):
                     patch.set_facecolor(color)
                     patch.set_alpha(0.7)
-            
-            # Add significance markers — star and p-value combined into a single
-            # compact text element (rather than two separately-placed pieces) so
-            # they can't visually collide with each other
+
+            # Significance: star and p-value in a single text element
             y_max = ax.get_ylim()[1]
             y_range = ax.get_ylim()[1] - ax.get_ylim()[0]
-            
+            dir_results = stats_results.get(task, {}).get(direction, {})
+
             n_sig_shown = 0
-            for comm_idx, community in enumerate(communities):
-                if (task in stats_results and direction in stats_results[task] and 
-                    community in stats_results[task][direction]):
-                    
-                    result = stats_results[task][direction][community]
-                    if result.get('significant', False):
-                        x_pos = comm_idx * 1.2 + 0.2  # Center between the two group positions
-                        label_y = y_max + 0.06 * y_range
+            for comm_pos, community in enumerate(communities):
+                result = dir_results.get(community)
+                if result is not None and result.get('significant', False):
+                    p_val = result['p_corrected']
+                    p_text = 'p<0.001' if p_val < 0.001 else f'p={p_val:.3f}'
+                    ax.text(comm_pos * 1.2 + 0.2, y_max + 0.06 * y_range, f'* {p_text}',
+                            ha='center', va='bottom', fontsize=9, fontweight='bold', color='red')
+                    n_sig_shown += 1
 
-                        p_val = result['p_corrected']
-                        p_text = 'p<0.001' if p_val < 0.001 else f'p={p_val:.3f}'
-
-                        ax.text(x_pos, label_y, f'* {p_text}', ha='center', va='bottom',
-                               fontsize=9, fontweight='bold', color='red')
-                        n_sig_shown += 1
-            
-            # Give the annotations room so they don't collide with the subplot title
             if n_sig_shown > 0:
                 ax.set_ylim(top=y_max + 0.22 * y_range)
-            
-            # Customize subplot
+
             ax.set_title(f'{task} - {direction}'
                          + (f'  ({n_dropped} singleton community skipped)' if n_dropped == 1
                             else f'  ({n_dropped} singleton communities skipped)' if n_dropped > 1
@@ -1587,40 +1656,38 @@ def create_community_strength_plot(df, stats_results, resolution, save_path=None
                          pad=16 if n_sig_shown > 0 else 6, fontsize=11)
             ax.set_ylabel('Intra-Community Strength')
             ax.grid(True, alpha=0.3)
-            
-            # Set x-axis labels — annotate singleton sides using community_sizes
-            # (Louvain/"own" path only) so a 0 there reads as expected, not a bug
+
+            # x-tick labels: the community number of the CSV; singleton sides
+            # (own communities) and untested communities are marked
             community_labels = []
-            for i, community in enumerate(communities):
-                label = f'C{i+1}'
-                if community_sizes is not None:
-                    idx_vals = subset[subset['community'] == community]['community_idx'].values
-                    if len(idx_vals) > 0:
-                        orig_idx = int(idx_vals[0])
-                        sizes_for_dir = community_sizes.get(task, {}).get(direction, [])
-                        if 0 <= orig_idx < len(sizes_for_dir):
-                            control_size, disease_size = sizes_for_dir[orig_idx]
-                            singleton_note = []
-                            if control_size == 1:
-                                singleton_note.append('Ctrl')
-                            if disease_size == 1:
-                                singleton_note.append(list(groups)[1] if len(groups) > 1 and groups[0] == 'Control' else 'PD')
-                            if singleton_note:
-                                label += f"\n({'+'.join(singleton_note)} singleton)"
+            sizes_for_dir = (community_sizes or {}).get(task, {}).get(direction, [])
+            for community in communities:
+                number = _community_number(community)
+                label = f'C{number}'
+                if 0 <= number - 1 < len(sizes_for_dir):
+                    control_size, disease_size = sizes_for_dir[number - 1]
+                    singleton_note = []
+                    if control_size == 1:
+                        singleton_note.append(CONTROL_GROUP)
+                    if disease_size == 1:
+                        singleton_note.append(clinical_label)
+                    if singleton_note:
+                        label += f"\n({'+'.join(singleton_note)} singleton)"
+                result = dir_results.get(community)
+                if result is not None and result.get('test_status', 'tested') != 'tested':
+                    label += "\nn.t."
                 community_labels.append(label)
             ax.set_xticks([i * 1.2 + 0.2 for i in range(len(communities))])
             ax.set_xticklabels(community_labels, fontsize=8)
-            
-            # Add legend only to the first subplot
+
             if task_idx == 0 and dir_idx == 0:
-                legend_elements = [plt.Rectangle((0,0),1,1, facecolor=group_colors.get(group, f'C{i}'), 
-                                                alpha=0.7, label=group) 
-                                 for i, group in enumerate(groups)]
+                legend_elements = [plt.Rectangle((0, 0), 1, 1, facecolor=group_colors.get(group, f'C{i}'),
+                                                 alpha=0.7, label=group)
+                                   for i, group in enumerate(groups)]
                 ax.legend(handles=legend_elements, loc='upper right', fontsize=10)
-    
+
     plt.tight_layout()
-    
-    # Save figure if path provided
+
     if save_path:
         Path(save_path).parent.mkdir(parents=True, exist_ok=True)
         plt.savefig(save_path, dpi=300, bbox_inches='tight')
@@ -1633,9 +1700,30 @@ def create_community_strength_plot(df, stats_results, resolution, save_path=None
 # Threshold analysis (literature communities)
 # =============================================================================
 
-def analyze_threshold_ratios(diagnosis, kinematics_list, task_names, tracking_systems, runs, pd_on,
-                             base_path, marker_list, full, correlation_method, consensus_communities,
-                             threshold_list):
+def _community_threshold_ratios(G, communities, threshold):
+    """Share of intra-community edges with weight >= threshold, per community.
+
+    Weights are r + ``GRAPH_WEIGHT_OFFSET`` (never negative), so a threshold
+    t means r >= t - offset. A community without internal edges gets 0.
+    """
+    node_to_community = {}
+    for i, community in enumerate(communities):
+        for node in community:
+            node_to_community[node] = i
+
+    above = [0] * len(communities)
+    total = [0] * len(communities)
+    for node1, node2, data in G.edges(data=True):
+        comm1 = node_to_community.get(node1, -1)
+        if comm1 != -1 and comm1 == node_to_community.get(node2, -1):
+            total[comm1] += 1
+            if data['weight'] >= threshold:
+                above[comm1] += 1
+
+    return [a / t if t > 0 else 0 for a, t in zip(above, total)]
+
+
+def analyze_threshold_ratios(subject_graphs, consensus_communities, full, threshold_list):
     """Share of intra-community edges above each threshold, per literature community.
 
     For every participant (average kinectome graph) and every value in
@@ -1643,94 +1731,31 @@ def analyze_threshold_ratios(diagnosis, kinematics_list, task_names, tracking_sy
     ``CONSENSUS_COMMUNITIES`` whose weight (r + ``GRAPH_WEIGHT_OFFSET``) is
     >= the threshold.
 
+    Parameters
+    ----------
+    subject_graphs : SubjectGraphs
+        Output of :func:`load_subject_graphs`.
+    consensus_communities : list[set[str]]
+        Literature communities.
+    full : bool
+        Full or directional kinectomes.
+    threshold_list : list[float]
+        Weight thresholds (``MODULARITY_THRESHOLD_LIST``).
+
     Returns
     -------
     dict
         ``{threshold: {group: {sub_id: {task: {kinematic: {direction:
         np.array(share per community)}}}}}}``.
     """
-    from config import EXCLUDE_MARKERS_BY_TASK, KINECTOME_SAVE_PATH
+    all_results = {threshold: subject_graphs.empty_scores() for threshold in threshold_list}
 
-    task_disease_ids, task_control_ids, disease_sub_ids, matched_control_sub_ids = _matched_groups(diagnosis, task_names)
-    disease_label = _disease_label(diagnosis)
-    print(f"  analyze_threshold_ratios: {len(disease_sub_ids)} disease, {len(matched_control_sub_ids)} controls")
-
-    def calculate_community_threshold_ratios(G, communities, threshold):
-        """Share of intra-community edges with weight >= threshold, per community."""
-        node_to_community = {}
-        for i, community in enumerate(communities):
-            for node in community:
-                node_to_community[node] = i
-
-        community_ratios = []
-
-        for comm_idx in range(len(communities)):
-            above_threshold = 0
-            total_edges = 0
-
-            for edge in G.edges(data=True):
-                node1, node2, data = edge
-                comm1 = node_to_community.get(node1, -1)
-                comm2 = node_to_community.get(node2, -1)
-
-                # Only count intra-community edges
-                if comm1 == comm2 == comm_idx:
-                    total_edges += 1
-                    if abs(data['weight']) >= threshold:
-                        above_threshold += 1
-
-            ratio = above_threshold / total_edges if total_edges > 0 else 0
-            community_ratios.append(ratio)
-
-        return community_ratios
-
-    # Results for all thresholds
-    all_results = {}
-
-    for threshold in threshold_list:
-        print(f"Processing threshold: {threshold}")
-
-        metrics = _empty_scores(diagnosis, disease_sub_ids, matched_control_sub_ids,
-                                task_names, kinematics_list, full)
-
-        for kinematics in kinematics_list:
-            for sub_id in disease_sub_ids + matched_control_sub_ids:
-                is_disease = sub_id in disease_sub_ids
-                group = disease_label if is_disease else "Control"
-
-                for tracksys in tracking_systems:
-                    for task_name in task_names:
-                        if not _in_task_group(sub_id, task_name, is_disease, task_disease_ids, task_control_ids):
-                            continue
-                        for run in runs:
-                            if sub_id in pd_on:
-                                run = 'on'
-                            elif not is_disease:
-                                run = None
-
-                            kinectomes = load_kinectomes(KINECTOME_SAVE_PATH, sub_id, task_name, tracksys, run, kinematics, full, correlation_method)
-                            if kinectomes is None:
-                                print(f"    No kinectomes: {sub_id}/{task_name}/run={run}")
-                                continue
-
-                            # Average kinectome (across gait cycles)
-                            avg_kinectomes = np.mean(kinectomes, axis=0)
-
-                            # Strip excluded markers + build graphs (full/directional uniform)
-                            exclude = EXCLUDE_MARKERS_BY_TASK.get(task_name, [])
-                            graphs, effective_marker_list, _node_labels = _reduce_and_build_graphs(
-                                avg_kinectomes, marker_list, exclude, full
-                            )
-
-                            # Consensus communities relabelled to match the graph nodes
-                            graph_consensus = _consensus_for_graph(consensus_communities, full, exclude, _node_labels)
-
-                            directions = _direction_labels_for_graphs(graphs)
-                            for i, direction in enumerate(directions):
-                                ratios = calculate_community_threshold_ratios(graphs[i], graph_consensus, threshold)
-                                metrics[group][sub_id][task_name][kinematics][direction] = np.array(ratios)
-
-        all_results[threshold] = metrics
+    for (group, sub_id, task, kinematics), (graphs, node_labels, exclude) in subject_graphs.items():
+        graph_consensus = _consensus_for_graph(consensus_communities, full, exclude, node_labels)
+        for direction, G in zip(_direction_labels_for_graphs(graphs), graphs):
+            for threshold in threshold_list:
+                ratios = _community_threshold_ratios(G, graph_consensus, threshold)
+                all_results[threshold][group][sub_id][task][kinematics][direction] = np.array(ratios)
 
     return all_results
 
@@ -1739,277 +1764,213 @@ def perform_threshold_statistics(all_results, correction_method='fdr_bh', remove
     """Mann-Whitney U test between the groups for every threshold, task, direction and community.
 
     Outliers are removed within each group first (``remove_outliers``,
-    ``outlier_k``). The p-values are corrected within each threshold, task and direction
-    (``correction_method``: any ``statsmodels`` ``multipletests`` method, or
-    ``'none'``).
+    ``outlier_k``). The p-values are corrected within each threshold, task
+    and direction (``correction_method``: any ``statsmodels``
+    ``multipletests`` method, or ``'none'``). Communities whose values are
+    identical in both groups (e.g. no edge above the threshold for anyone)
+    are not tested and not part of the family (see :func:`_compare_community`).
 
     Returns
     -------
     dict
         ``{threshold: {task: {direction: {community: result}}}}``.
     """
-    
     stats_results = {}
-    
+
     for threshold, metrics in all_results.items():
-        # Convert to DataFrame
         df = convert_to_dataframe(metrics)
-        
-        # Perform tests
-        results = {}
-        
-        tasks = df['task'].unique()
-        directions = df['direction'].unique()
-        communities = df['community'].unique()
-        groups = df['group'].unique()
-        
-        if len(groups) != 2:
-            continue
-        
-        group1, group2 = groups
-        
-        for task in tasks:
-            results[task] = {}
-            for direction in directions:
-                results[task][direction] = {}
-                
-                # Collect p-values for this specific task-direction combination
-                task_dir_p_values = []
-                task_dir_results = []
-                
-                for community in communities:
-                    mask = (df['task'] == task) & (df['direction'] == direction) & (df['community'] == community)
-                    condition_data = df[mask]
-                    
-                    if condition_data.empty:
-                        continue
-                    
-                    group1_data = condition_data[condition_data['group'] == group1]['strength'].values
-                    group2_data = condition_data[condition_data['group'] == group2]['strength'].values
-
-                    # Outliers within each group
-                    n_out1 = n_out2 = 0
-                    if remove_outliers:
-                        keep1, keep2 = iqr_keep_mask(group1_data, outlier_k), iqr_keep_mask(group2_data, outlier_k)
-                        n_out1, n_out2 = int((~keep1).sum()), int((~keep2).sum())
-                        group1_data, group2_data = group1_data[keep1], group2_data[keep2]
-
-                    if len(group1_data) > 0 and len(group2_data) > 0:
-                        statistic, p_value = stats.mannwhitneyu(group1_data, group2_data, alternative='two-sided')
-
-                        result = {
-                            'p_value': p_value,
-                            f'{group1}_mean': np.mean(group1_data),
-                            f'{group1}_std': np.std(group1_data),
-                            f'{group1}_n': len(group1_data),
-                            f'{group1}_n_outliers': n_out1,
-                            f'{group2}_mean': np.mean(group2_data),
-                            f'{group2}_std': np.std(group2_data),
-                            f'{group2}_n': len(group2_data),
-                            f'{group2}_n_outliers': n_out2,
-                            'groups': (group1, group2),
-                            'community': community
-                        }
-                        
-                        task_dir_p_values.append(p_value)
-                        task_dir_results.append(result)
-                
-                # Correction within this task-direction combination only
-                if task_dir_p_values:
-                    rejected, p_corrected = _correct(task_dir_p_values, correction_method)
-                    
-                    # Store corrected results
-                    for i, result in enumerate(task_dir_results):
-                        community = result['community']
-                        result['p_corrected'] = p_corrected[i]
-                        result['significant'] = rejected[i]
-                        # Remove the temporary community key
-                        del result['community']
-                        results[task][direction][community] = result
-        
-        stats_results[threshold] = results
-    
-    return stats_results
-
-def convert_to_dataframe_threshold(metrics):
-    """Threshold metrics -> long DataFrame (used by :func:`plot_threshold_results`)."""
-    data_rows = []
-    
-    for group, subjects in metrics.items():
-        for subject_id, tasks in subjects.items():
-            for task, kinematics_dict in tasks.items():
-                for kinematics, directions in kinematics_dict.items():
-                    for direction, community_values in directions.items():
-                        if community_values is not None:
-                            for community_idx, value in enumerate(community_values):
-                                if value is not None:
-                                    data_rows.append({
-                                        'group': group,
-                                        'subject_id': subject_id,
-                                        'task': task,
-                                        'direction': direction,
-                                        'community': f'Community_{community_idx + 1}',
-                                        'strength': float(value)
-                                    })
-    
-    return pd.DataFrame(data_rows)
-
-def plot_threshold_results(all_results, stats_results, save_dir):
-    """One figure per threshold: threshold ratio per community and group, with significance."""
-    
-    Path(save_dir).mkdir(parents=True, exist_ok=True)
-    
-    for threshold, metrics in all_results.items():
-        df = convert_to_dataframe_threshold(metrics)
-        
         if df.empty:
             continue
-        
-        # Create plot
+        _single_kinematic(df)
+
+        groups = df['group'].unique()
+        if len(groups) != 2:
+            continue
+        group1, group2 = groups
+
+        results = {}
+        for task in df['task'].unique():
+            results[task] = {}
+            for direction in df['direction'].unique():
+                results[task][direction] = {}
+                cond = df[(df['task'] == task) & (df['direction'] == direction)]
+                for community in sorted(cond['community'].unique(), key=_community_number):
+                    condition_data = cond[cond['community'] == community]
+                    result = _compare_community(
+                        condition_data[condition_data['group'] == group1]['strength'].values,
+                        condition_data[condition_data['group'] == group2]['strength'].values,
+                        group1, group2, remove_outliers, outlier_k)
+                    if result is not None:
+                        results[task][direction][community] = result
+                # Correction within this task-direction combination only
+                _apply_correction(results[task][direction], list(results[task][direction]),
+                                  correction_method)
+
+        stats_results[threshold] = results
+
+    return stats_results
+
+
+def plot_threshold_results(all_results, stats_results, save_dir):
+    """One figure per threshold: threshold ratio per community and group, with significance.
+
+    Communities are labelled ``C<n>``, the same number as ``Community_<n>``
+    in the CSV.
+    """
+    Path(save_dir).mkdir(parents=True, exist_ok=True)
+
+    for threshold, metrics in all_results.items():
+        df = convert_to_dataframe(metrics)
+        if df.empty:
+            continue
+
         tasks = sorted(df['task'].unique())
         directions = ['full', 'AP', 'ML', 'V']
         existing_directions = [d for d in directions if d in df['direction'].unique()]
-        
-        fig, axes = plt.subplots(len(tasks), len(existing_directions), 
-                                figsize=(5 * len(existing_directions), 4 * len(tasks)),
-                                squeeze=False)
-        # squeeze=False guarantees axes is always a 2D array, so indexing
-        # axes[task_idx, dir_idx] works even for a single task/direction (full).
-        
+
+        fig, axes = plt.subplots(len(tasks), len(existing_directions),
+                                 figsize=(5 * len(existing_directions), 4 * len(tasks)),
+                                 squeeze=False)
+
         groups = sorted(df['group'].unique())
         group_colors = _group_colors(groups)
-        
-        fig.suptitle(f'Community Threshold Ratio Analysis (Threshold = {threshold})', 
+
+        fig.suptitle(f'Community Threshold Ratio Analysis (Threshold = {threshold})',
                      fontsize=16, fontweight='bold')
-        
+
         for task_idx, task in enumerate(tasks):
             for dir_idx, direction in enumerate(existing_directions):
                 ax = axes[task_idx, dir_idx]
-                
                 subset = df[(df['task'] == task) & (df['direction'] == direction)]
-                
+
                 if subset.empty:
                     ax.text(0.5, 0.5, 'No Data', ha='center', va='center', transform=ax.transAxes)
                     ax.set_title(f'{task} - {direction}')
                     continue
-                
-                communities = sorted(subset['community'].unique())
-                positions = []
-                data_for_box = []
-                colors_for_box = []
-                
-                pos_offset = 0
-                for comm_idx, community in enumerate(communities):
+
+                communities = sorted(subset['community'].unique(), key=_community_number)
+                positions, data_for_box, colors_for_box = [], [], []
+                for comm_pos, community in enumerate(communities):
                     for group_idx, group in enumerate(groups):
-                        group_data = subset[(subset['community'] == community) & 
-                                          (subset['group'] == group)]['strength'].values
-                        
+                        group_data = subset[(subset['community'] == community) &
+                                            (subset['group'] == group)]['strength'].values
                         if len(group_data) > 0:
                             data_for_box.append(group_data)
-                            positions.append(pos_offset + group_idx * 0.4)
+                            positions.append(comm_pos * 1.2 + group_idx * 0.4)
                             colors_for_box.append(group_colors.get(group, f'C{group_idx}'))
-                    
-                    pos_offset += 1.2
-                
+
                 if data_for_box:
                     bp = ax.boxplot(data_for_box, positions=positions, patch_artist=True,
-                                   widths=0.3, showfliers=True)
-                    
+                                    widths=0.3, showfliers=True)
                     for patch, color in zip(bp['boxes'], colors_for_box):
                         patch.set_facecolor(color)
                         patch.set_alpha(0.7)
-                
-                # Add significance markers
-                if threshold in stats_results:
-                    y_max = ax.get_ylim()[1]
-                    y_range = ax.get_ylim()[1] - ax.get_ylim()[0]
-                    
-                    for comm_idx, community in enumerate(communities):
-                        if (task in stats_results[threshold] and 
-                            direction in stats_results[threshold][task] and 
-                            community in stats_results[threshold][task][direction]):
-                            
-                            result = stats_results[threshold][task][direction][community]
-                            if result.get('significant', False):
-                                x_pos = comm_idx * 1.2 + 0.2
-                                y_pos = y_max + 0.02 * y_range
-                                
-                                ax.text(x_pos, y_pos, '*', ha='center', va='bottom', 
-                                       fontsize=16, fontweight='bold', color='red')
-                                
-                                p_val = result['p_corrected']
-                                p_text = 'p<0.001' if p_val < 0.001 else f'p={p_val:.3f}'
-                                ax.text(x_pos, y_pos + 0.03 * y_range, p_text, ha='center', va='bottom', 
-                                       fontsize=8, color='red')
-                
+
+                dir_results = stats_results.get(threshold, {}).get(task, {}).get(direction, {})
+                y_max = ax.get_ylim()[1]
+                y_range = ax.get_ylim()[1] - ax.get_ylim()[0]
+                for comm_pos, community in enumerate(communities):
+                    result = dir_results.get(community)
+                    if result is not None and result.get('significant', False):
+                        x_pos = comm_pos * 1.2 + 0.2
+                        y_pos = y_max + 0.02 * y_range
+                        ax.text(x_pos, y_pos, '*', ha='center', va='bottom',
+                                fontsize=16, fontweight='bold', color='red')
+                        p_val = result['p_corrected']
+                        p_text = 'p<0.001' if p_val < 0.001 else f'p={p_val:.3f}'
+                        ax.text(x_pos, y_pos + 0.03 * y_range, p_text, ha='center', va='bottom',
+                                fontsize=8, color='red')
+
                 ax.set_title(f'{task} - {direction}')
                 ax.set_ylabel('Threshold Ratio')
                 ax.grid(True, alpha=0.3)
-                
-                community_labels = [f'C{i+1}' for i in range(len(communities))]
+
+                community_labels = []
+                for community in communities:
+                    label = f'C{_community_number(community)}'
+                    result = dir_results.get(community)
+                    if result is not None and result.get('test_status', 'tested') != 'tested':
+                        label += "\nn.t."
+                    community_labels.append(label)
                 ax.set_xticks([i * 1.2 + 0.2 for i in range(len(communities))])
                 ax.set_xticklabels(community_labels)
-                
+
                 if task_idx == 0 and dir_idx == 0:
-                    legend_elements = [plt.Rectangle((0,0),1,1, facecolor=group_colors.get(group, f'C{i}'), 
-                                                    alpha=0.7, label=group) 
-                                     for i, group in enumerate(groups)]
+                    legend_elements = [plt.Rectangle((0, 0), 1, 1, facecolor=group_colors.get(group, f'C{i}'),
+                                                     alpha=0.7, label=group)
+                                       for i, group in enumerate(groups)]
                     ax.legend(handles=legend_elements, loc='upper right', fontsize=10)
-        
+
         plt.tight_layout()
-        
+
         save_path = Path(save_dir) / f'threshold_ratio_{threshold}.png'
         plt.savefig(save_path, dpi=300, bbox_inches='tight')
-        plt.close()
+        plt.close(fig)
         print(f"Saved plot for threshold {threshold}")
 
+
 def check_community_consistency(consensus_communities, marker_list):
-    """Print which body segments belong to each literature community."""
+    """Print which body segments belong to each literature community, and warn
+    about markers that are in none (they are added as an extra community)."""
     print("Community Composition:")
     print("=" * 50)
-    
+
     for i, community in enumerate(consensus_communities):
         print(f"\nCommunity {i+1}:")
         community_markers = [marker for marker in marker_list if marker in community]
         for marker in sorted(community_markers):
             print(f"  - {marker}")
-    
+
     print(f"\nTotal markers in communities: {sum(len(comm) for comm in consensus_communities)}")
     print(f"Total markers in marker_list: {len(marker_list)}")
-    
-    # Check for markers not in any community
+
     all_community_markers = set()
     for community in consensus_communities:
         all_community_markers.update(community)
-    
+
     missing_markers = set(marker_list) - all_community_markers
     if missing_markers:
-        print(f"\nMarkers not in any community: {sorted(missing_markers)}")
-    
+        print(f"\nWARNING: markers in no CONSENSUS_COMMUNITIES community: {sorted(missing_markers)}. "
+              f"They are added as an extra community in every analysis of the literature communities.")
+
     return consensus_communities
 
 
-def run_threshold_analysis(diagnosis, kinematics_list, task_names, tracking_systems, runs, pd_on,
-                           base_path, marker_list, full, correlation_method, consensus_communities,
-                           threshold_list, result_base_path, correction_method='fdr_bh'):
+def run_threshold_analysis(subject_graphs, consensus_communities, marker_list, full, threshold_list,
+                           result_base_path, correction_method='fdr_bh'):
     """Threshold analysis: ratios, group statistics, plots and CSV.
 
     Outputs go to ``result_base_path/modularity/threshold_ratio_plots/``.
+
+    Parameters
+    ----------
+    subject_graphs : SubjectGraphs
+        Output of :func:`load_subject_graphs`.
+    consensus_communities : list[set[str]]
+        Literature communities.
+    marker_list : list[str]
+        Marker names (for the community composition printout).
+    full : bool
+        Full or directional kinectomes.
+    threshold_list : list[float]
+        Weight thresholds (``MODULARITY_THRESHOLD_LIST``).
+    result_base_path : str or Path
+        Results folder.
+    correction_method : str
+        Multiple-comparison correction.
 
     Returns
     -------
     all_results, stats_results : dict
         See :func:`analyze_threshold_ratios` and :func:`perform_threshold_statistics`.
     """
+    from config import OUTLIER_IQR_K, REMOVE_OUTLIERS
+
     print("Checking community composition...")
     check_community_consistency(consensus_communities, marker_list)
 
     print("\nAnalyzing threshold ratios...")
-    all_results = analyze_threshold_ratios(diagnosis, kinematics_list, task_names, tracking_systems,
-                                           runs, pd_on, base_path, marker_list, full, correlation_method,
-                                           consensus_communities, threshold_list)
-
-    from config import OUTLIER_IQR_K, REMOVE_OUTLIERS
+    all_results = analyze_threshold_ratios(subject_graphs, consensus_communities, full, threshold_list)
 
     print("Performing statistical analysis...")
     stats_results = perform_threshold_statistics(all_results, correction_method, REMOVE_OUTLIERS, OUTLIER_IQR_K)
@@ -2044,7 +2005,8 @@ def allegiance_permutation_tests(average_group_allegiance_matrices, diagnosis, t
     """Compare the two group allegiance matrices with a permutation test.
 
     Uses ``permutation.permute`` (Spearman's rho between the upper triangles;
-    marker labels shuffled within upper and lower body). Histograms go to
+    marker labels shuffled within the body parts of
+    ``PERMUTATION_BODY_PARTS``). Histograms go to
     ``modularity/allegiance_matrices/``; rho and p of all comparisons are
     saved to ``modularity/allegiance_permutation_reso_<resolution>.csv``.
 
@@ -2055,14 +2017,14 @@ def allegiance_permutation_tests(average_group_allegiance_matrices, diagnosis, t
     """
     from config import EXCLUDE_MARKERS_BY_TASK
 
-    disease_label = _disease_label(diagnosis)
+    disease_label = clinical_group_name(diagnosis)
     rows = []
     for task in task_names:
         exclude = EXCLUDE_MARKERS_BY_TASK.get(task, [])
         effective_marker_list = [m for m in marker_list if m not in exclude] if exclude else marker_list
         for kinematic in kinematics_list:
             disease_data = average_group_allegiance_matrices.get(disease_label, {}).get(task, {}).get(kinematic, {})
-            control_data = average_group_allegiance_matrices.get('Control', {}).get(task, {}).get(kinematic, {})
+            control_data = average_group_allegiance_matrices.get(CONTROL_GROUP, {}).get(task, {}).get(kinematic, {})
             if not disease_data or not control_data:
                 print(f"  Skipping permutation for {task}-{kinematic}: no data for one or both groups")
                 continue
@@ -2104,10 +2066,17 @@ def allegiance_permutation_tests(average_group_allegiance_matrices, diagnosis, t
 # Main entry point
 # =============================================================================
 
-def modularity_main(diagnosis, kinematics_list, task_names, tracking_systems, runs, pd_on, base_path,
+def modularity_main(diagnosis, kinematics_list, task_names, tracking_systems, runs, pd_on,
                     marker_list, result_base_path, full,
                     correlation_method, threshold, clustering_method, consensus_communities):
     """Run the modularity analysis (pipeline Step 4).
+
+    Kinectomes are read from ``KINECTOME_SAVE_PATH``. The participants'
+    average-kinectome graphs are loaded once; the literature-community
+    strength and the threshold analysis (independent of the resolution) run
+    once; everything else runs for every value of
+    ``MODULARITY_RESOLUTION_LIST``. The Louvain allegiance matrices use
+    ``N_JOBS`` worker processes.
 
     Parameters
     ----------
@@ -2115,9 +2084,8 @@ def modularity_main(diagnosis, kinematics_list, task_names, tracking_systems, ru
         Diagnosis column name(s) defining the clinical group.
     kinematics_list, task_names, tracking_systems, runs, pd_on :
         Kinematic signals, tasks, tracking systems, medication conditions and
-        medication-ON participants (see ``config.py``).
-    base_path : str or Path
-        Root data directory.
+        medication-ON participants (see ``config.py``). Only the first
+        tracking system and medication condition are used.
     marker_list : list[str]
         Marker names in more-/less-affected order (``MARKER_LIST_AFFECT``).
     result_base_path : str or Path
@@ -2129,13 +2097,13 @@ def modularity_main(diagnosis, kinematics_list, task_names, tracking_systems, ru
     threshold : float
         Allegiance threshold for communities (``COMMUNITY_THRESHOLD``).
     clustering_method : str
-        Community detection method (``CLUSTERING_METHOD``).
+        Community detection method (``CLUSTERING_METHOD``; only ``'louvain'``).
     consensus_communities : list[set[str]]
         Literature communities (``CONSENSUS_COMMUNITIES``). Excluded markers
         are removed per task.
     """
     from config import (MODULARITY_CORRECTION_METHOD, MODULARITY_N_PERMUTATIONS,
-                        MODULARITY_RESOLUTION_LIST, MODULARITY_THRESHOLD_LIST)
+                        MODULARITY_RESOLUTION_LIST, MODULARITY_THRESHOLD_LIST, N_JOBS)
 
     correction_method = MODULARITY_CORRECTION_METHOD
     _valid_methods = ('none', 'bonferroni', 'sidak', 'holm-sidak', 'holm', 'simes-hochberg', 'hommel',
@@ -2143,13 +2111,8 @@ def modularity_main(diagnosis, kinematics_list, task_names, tracking_systems, ru
     if correction_method not in _valid_methods:
         raise ValueError(f"config.MODULARITY_CORRECTION_METHOD = '{correction_method}' is not valid. "
                          f"Choose one of: {list(_valid_methods)}.")
-
-    # Threshold analysis on the literature communities (independent of resolution)
-    run_threshold_analysis(
-        diagnosis, kinematics_list, task_names, tracking_systems, runs, pd_on,
-        base_path, marker_list, full, correlation_method, consensus_communities,
-        MODULARITY_THRESHOLD_LIST, result_base_path, correction_method
-    )
+    if clustering_method != 'louvain':
+        raise ValueError(f"config.CLUSTERING_METHOD = '{clustering_method}': only 'louvain' is supported.")
 
     def _print_significant(stats_results, label):
         """Print all significant results of a {task: {direction: {community: result}}} dict."""
@@ -2165,6 +2128,26 @@ def modularity_main(diagnosis, kinematics_list, task_names, tracking_systems, ru
         if not found:
             print("  none")
 
+    # Matched groups and the participants' average-kinectome graphs (once)
+    matched_groups = _matched_groups(diagnosis, task_names)
+    print("  Step: load_subject_graphs (average kinectome of every participant)...")
+    subject_graphs = load_subject_graphs(diagnosis, kinematics_list, task_names, tracking_systems, runs, pd_on,
+                                         marker_list, full, correlation_method, matched_groups)
+
+    # Threshold analysis on the literature communities (independent of resolution)
+    run_threshold_analysis(subject_graphs, consensus_communities, marker_list, full,
+                           MODULARITY_THRESHOLD_LIST, result_base_path, correction_method)
+
+    # Intra-community strength for the literature communities: the same
+    # partition for everyone, so independent of the resolution (once)
+    print("  Step: calculate_community_strength_metrics (literature/consensus communities)...")
+    metrics_consensus = calculate_community_strength_metrics(subject_graphs, consensus_communities, full)
+    _, stats_consensus = analyze_community_strength_data(
+        metrics_consensus['intra_community_strength'], None,
+        save_path=Path(result_base_path) / "modularity" / "intra_community_strength_CONSENSUS.png",
+        correction_method=correction_method)
+    _print_significant(stats_consensus, "intra-community strength (CONSENSUS)")
+
     # Modularity (Q) of every participant across the resolution sweep, for the
     # Q-vs-resolution plot and CSV at the end
     q_consensus_by_resolution = {}
@@ -2176,9 +2159,10 @@ def modularity_main(diagnosis, kinematics_list, task_names, tracking_systems, ru
         # Participants' average allegiance matrices (computed once per
         # resolution, then loaded from the saved file)
         print("  Step: load_allegiance_matrices (slow — runs Louvain per gait cycle)...")
-        avg_subject_allegiance_matrices = load_allegiance_matrices(diagnosis, kinematics_list, task_names,
-                                                                   tracking_systems, runs, pd_on, base_path,
-                                                                   marker_list, result_base_path, full, correlation_method, clustering_method, resolution)
+        avg_subject_allegiance_matrices = load_allegiance_matrices(
+            diagnosis, kinematics_list, task_names, tracking_systems, runs, pd_on, marker_list,
+            result_base_path, full, correlation_method, clustering_method, resolution,
+            matched_groups=matched_groups, n_jobs=N_JOBS)
 
         # Group allegiance matrices (average across participants)
         print("  Step: calculate_avg_allg_mtrx...")
@@ -2205,40 +2189,29 @@ def modularity_main(diagnosis, kinematics_list, task_names, tracking_systems, ru
                             _sizes = sorted(len(c) for c in _comms)
                             print(f"    {_grp}/{_task}/{_kin}/{_dir}: {len(_comms)} communities, sizes={_sizes}")
 
-        # (a) Literature communities: the same partition for everyone, so the
-        # strength values don't depend on resolution
-        print("  Step: calculate_community_strength_metrics (literature/consensus communities)...")
-        metrics_consensus = calculate_community_strength_metrics(diagnosis, kinematics_list, task_names, tracking_systems, runs, pd_on, base_path, marker_list, result_base_path, full,
-                                                                 correlation_method, consensus_communities, resolution)
-
-        # (b) Each group's own communities (depend on resolution)
+        # Each group's own communities (depend on resolution)
         print("  Step: calculate_community_strength_metrics_own (Louvain-detected communities)...")
-        metrics_own, community_sizes_own = calculate_community_strength_metrics_own(diagnosis, kinematics_list, task_names, tracking_systems, runs, pd_on, base_path, marker_list, result_base_path, full,
-                                                                                    correlation_method, group_communities, resolution)
+        metrics_own, community_sizes_own = calculate_community_strength_metrics_own(
+            subject_graphs, group_communities, diagnosis, task_names, kinematics_list, full)
 
         # Modularity Q with each participant's own communities
         print("  Step: calc_modularity_per_subject...")
-        q_own_by_resolution[resolution] = calc_modularity_per_subject(
-            subject_communities, marker_list, diagnosis, kinematics_list,
-            task_names, base_path, tracking_systems, runs, pd_on, full, correlation_method, resolution)
+        q_own_by_resolution[resolution] = calc_modularity_per_subject(subject_graphs, subject_communities, resolution)
 
         # Modularity Q with the literature communities
         print("  Step: calculate_modularity (consensus)...")
-        q_consensus_by_resolution[resolution] = calculate_modularity(
-            diagnosis, kinematics_list, task_names, tracking_systems, runs, pd_on, base_path, marker_list,
-            result_base_path, full, correlation_method, consensus_communities, resolution)
+        q_consensus_by_resolution[resolution] = calculate_modularity(subject_graphs, consensus_communities,
+                                                                     full, resolution)
 
-        # Group comparison of intra-community strength (separate files per community source)
-        community_sizes_by_label = {"CONSENSUS": None, "LOUVAIN": community_sizes_own}
-        for label, metrics in [("CONSENSUS", metrics_consensus), ("LOUVAIN", metrics_own)]:
-            df, stats_results = analyze_community_strength_data(
-                metrics['intra_community_strength'],
-                resolution,
-                save_path=Path(result_base_path) / "modularity" / f"intra_community_strength_{label}_reso_{str(resolution)}.png",
-                correction_method=correction_method,
-                community_sizes=community_sizes_by_label[label]
-            )
-            _print_significant(stats_results, f"intra-community strength ({label}), resolution={resolution}")
+        # Group comparison of intra-community strength (own communities)
+        _, stats_own = analyze_community_strength_data(
+            metrics_own['intra_community_strength'],
+            resolution,
+            save_path=Path(result_base_path) / "modularity" / f"intra_community_strength_LOUVAIN_reso_{str(resolution)}.png",
+            correction_method=correction_method,
+            community_sizes=community_sizes_own
+        )
+        _print_significant(stats_own, f"intra-community strength (LOUVAIN), resolution={resolution}")
 
         plot_all_allegiance_matrices_with_communities(average_group_allegiance_matrices, group_communities, marker_list, result_base_path, correlation_method, full, resolution)
 

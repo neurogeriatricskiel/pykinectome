@@ -6,7 +6,7 @@ Two group kinectomes (e.g. the average kinectome of the clinical group and
 of the control group) are compared with Spearman's rho between their
 off-diagonal (upper-triangle) elements. The null distribution is built by
 randomly shuffling the marker labels of one group kinectome, separately
-within the upper body and within the lower body.
+within each body part of ``PERMUTATION_BODY_PARTS`` (``config.py``).
 
 - ``permutation_test_one_p``: run the test for every task / kinematic signal
   / direction and plot the group kinectomes (used by
@@ -36,51 +36,58 @@ def _infer_directions(variability_scores):
     return ['AP', 'ML', 'V']
 
 
-def get_adaptive_subgroups(marker_list):
-    """Split the markers into the upper- and lower-body shuffling subgroups.
+def _base_name(label):
+    """Marker name without a trailing direction suffix (``'head_AP'`` -> ``'head'``)."""
+    for d in ('_AP', '_ML', '_V'):
+        if label.endswith(d):
+            return label[:-len(d)]
+    return label
 
-    Markers excluded from the kinectome are automatically left out of the
-    subgroups.
+
+def get_adaptive_subgroups(marker_list, warn=True):
+    """Split the markers into the body parts within which labels are shuffled.
+
+    The body parts are ``PERMUTATION_BODY_PARTS`` in ``config.py``. Markers
+    excluded from the kinectome are automatically left out of the body parts.
 
     Works whether ``marker_list`` is a base list (e.g. ``'head'``) or an
     already-expanded per-direction list (e.g. ``'head_AP'``, ``'head_ML'``,
-    ``'head_V'``): subgroup membership is decided by the base marker name,
-    so expanded labels are grouped correctly.
+    ``'head_V'``): membership is decided by the base marker name, so expanded
+    labels are grouped correctly.
 
     Parameters
     ----------
     marker_list : list[str]
         Marker labels of the kinectome rows/columns.
+    warn : bool
+        Print a warning if some markers are in no body part (they are then
+        never shuffled).
 
     Returns
     -------
     dict[str, list[str]]
-        ``{'upper_body': [...], 'lower_body': [...]}``, using the labels
-        exactly as they appear in ``marker_list``.
+        ``{body_part: [labels]}``, using the labels exactly as they appear in
+        ``marker_list``.
     """
-    base_subgroups = {
-        "upper_body": ['head', 'sternum', 'shoulder_las', 'shoulder_mas', 'asis_las', 'asis_mas', 'psis_las', 'psis_mas',
-                    'elbow_las', 'wrist_las', 'hand_las', 'elbow_mas', 'wrist_mas', 'hand_mas'],
-        "lower_body": ['thigh_las', 'shank_las', 'ankle_las', 'toe_las', 'thigh_mas', 'shank_mas', 'ankle_mas', 'toe_mas']
-    }
-
-    def _base_name(m):
-        # Strip a trailing direction suffix (_AP/_ML/_V) if present.
-        for d in ('_AP', '_ML', '_V'):
-            if m.endswith(d):
-                return m[:-len(d)]
-        return m
+    from config import PERMUTATION_BODY_PARTS
 
     base_to_group = {}
-    for group, markers in base_subgroups.items():
+    for group, markers in PERMUTATION_BODY_PARTS.items():
         for m in markers:
             base_to_group[m] = group
 
-    subgroups = {group: [] for group in base_subgroups}
+    subgroups = {group: [] for group in PERMUTATION_BODY_PARTS}
+    unassigned = []
     for m in marker_list:
         group = base_to_group.get(_base_name(m))
-        if group is not None:
+        if group is None:
+            unassigned.append(m)
+        else:
             subgroups[group].append(m)
+
+    if unassigned and warn:
+        print(f"  WARNING: {len(unassigned)} marker label(s) are in no body part of "
+              f"PERMUTATION_BODY_PARTS and are never shuffled: {unassigned}")
 
     return subgroups
 
@@ -91,9 +98,10 @@ def permute(matrix1, matrix2, marker_list, task, matrix_type, kinematic, directi
     The observed statistic is Spearman's rho between the upper triangles of
     ``matrix1`` and ``matrix2``. The null distribution is built by
     shuffling the marker labels of ``matrix1`` ``n_iter`` times, separately
-    within the upper body and within the lower body
-    (``get_adaptive_subgroups``). A histogram of the null distribution is
-    saved.
+    within each body part of ``PERMUTATION_BODY_PARTS``
+    (``get_adaptive_subgroups``); every shuffle is a uniformly random
+    permutation within each body part. The random stream is seeded with
+    ``PERMUTATION_SEED``. A histogram of the null distribution is saved.
 
     Parameters
     ----------
@@ -117,50 +125,49 @@ def permute(matrix1, matrix2, marker_list, task, matrix_type, kinematic, directi
         Two-tailed permutation p-value,
         ``(#{|rho_perm| >= |rho_obs|} + 1) / (n_iter + 1)``.
     """
+    from config import PERMUTATION_SEED
+
+    matrix1 = np.asarray(matrix1)
+    matrix2 = np.asarray(matrix2)
+
     # Expand the marker list to per-direction labels FIRST if the matrix is a
-    # full kinectome (nodes are head_AP, head_ML, ...). Subgroups must then be
-    # built from this same (possibly expanded) list so the shuffle can locate
-    # each member in shuffled_markers.
+    # full kinectome (nodes are head_AP, head_ML, ...), so the body parts are
+    # built from labels that match the matrix rows.
     if matrix1.shape != (len(marker_list), len(marker_list)):
         marker_list = expand_marker_list(marker_list)
+    if matrix1.shape != (len(marker_list), len(marker_list)) or matrix2.shape != matrix1.shape:
+        raise ValueError(f"Matrices of shape {matrix1.shape} and {matrix2.shape} do not match "
+                         f"{len(marker_list)} marker labels.")
 
-    # Subgroups of body segments (marker labels) for shuffling
+    # Row positions of the members of each body part (computed once)
     subgroups = get_adaptive_subgroups(marker_list)
-
-    df_group1 = pd.DataFrame(matrix1, index=marker_list, columns=marker_list)
-    df_group2 = pd.DataFrame(matrix2, index=marker_list, columns=marker_list)
+    position = {m: i for i, m in enumerate(marker_list)}
+    group_positions = [np.array([position[m] for m in members], dtype=int)
+                       for members in subgroups.values() if len(members) > 1]
 
     # Observed similarity
-    rho, p_value = stats.spearmanr(upper(df_group1), upper(df_group2))
-    print(f'rho = {np.round(rho, 2)} p_value = {p_value}  during {task} ({matrix_type}) for {kinematic} in {direction} direction')
+    m2_v = upper(matrix2)
+    true_rho, _ = stats.spearmanr(upper(matrix1), m2_v)
 
     # Nonparametric permutation testing (Monte Carlo)
-    np.random.seed(0)
-    rhos = []
-    true_rho = rho
-
-    # Upper triangle of the (fixed) second matrix
-    m2_v = upper(df_group2)
-
-    for _ in range(n_iter):
-        shuffled_markers = marker_list.copy()
-
-        # Shuffle **within** each broader subgroup
-        for group in subgroups.values():
-            shuffled_group = np.random.permutation(group)
-            for original, shuffled in zip(group, shuffled_group):
-                shuffled_markers[shuffled_markers.index(original)] = shuffled
-
-        # Apply shuffled marker order
-        shuffled_df1 = df_group1.loc[shuffled_markers, shuffled_markers]
-
-        r, _ = stats.spearmanr(upper(shuffled_df1), m2_v)
-        rhos.append(r)
+    rng = np.random.default_rng(PERMUTATION_SEED)
+    rhos = np.empty(n_iter)
+    for it in range(n_iter):
+        # order[i] = row of matrix1 placed at position i. Within each body part
+        # the rows are assigned by position from a uniform random permutation.
+        order = np.arange(len(marker_list))
+        for pos in group_positions:
+            order[pos] = pos[rng.permutation(len(pos))]
+        shuffled1 = matrix1[np.ix_(order, order)]
+        rhos[it], _ = stats.spearmanr(upper(shuffled1), m2_v)
 
     # Two-tailed p-value
-    perm_p = ((np.sum(np.abs(true_rho) <= np.abs(rhos))) + 1) / (n_iter + 1)
+    perm_p = (np.sum(np.abs(rhos) >= np.abs(true_rho)) + 1) / (n_iter + 1)
 
-    plotting.plot_permutation_histogram(rhos, true_rho, perm_p, result_base_path, task, kinematic, direction, matrix_type, correlation_method)
+    print(f'rho = {np.round(true_rho, 2)}, permutation p = {perm_p:.4f} ({n_iter} permutations) '
+          f'during {task} ({matrix_type}) for {kinematic} in {direction} direction')
+
+    plotting.plot_permutation_histogram(list(rhos), true_rho, perm_p, result_base_path, task, kinematic, direction, matrix_type, correlation_method)
     return true_rho, perm_p
 
 
@@ -178,13 +185,10 @@ def upper(df):
         Values above the diagonal (use ``scipy.spatial.distance.squareform``
         to rebuild the matrix).
     """
-    try:
-        assert(type(df)==np.ndarray)
-    except:
-        if type(df)==pd.DataFrame:
-            df = df.values
-        else:
-            raise TypeError('Must be np.ndarray or pd.DataFrame')
+    if isinstance(df, pd.DataFrame):
+        df = df.values
+    elif not isinstance(df, np.ndarray):
+        raise TypeError('Must be np.ndarray or pd.DataFrame')
     mask = np.triu_indices(df.shape[0], k=1)
     return df[mask]
 
@@ -221,8 +225,9 @@ def permutation_test_one_p(variability_scores, task_names, kinematics_list, mark
     Returns
     -------
     dict
-        ``{task: {kinematic: {direction: {'observed_rho', 'observed_p',
-        '<group>_n', ...}}}}``.
+        ``{task: {kinematic: {direction: {'observed_rho', 'p_permutation',
+        'n_permutations', '<group>_n', ...}}}}`` (rho and p are None if a
+        group has no data).
     """
     results = {}
 
@@ -265,7 +270,8 @@ def permutation_test_one_p(variability_scores, task_names, kinematics_list, mark
                 if len(group1_matrices) == 0 or len(group2_matrices) == 0:
                     results[task][kinematic][direction] = {
                         'observed_rho': None,
-                        'observed_p': None,
+                        'p_permutation': None,
+                        'n_permutations': n_permutations,
                         f'{group1}_n': len(group1_matrices),
                         f'{group2}_n': len(group2_matrices)
                     }
@@ -278,7 +284,7 @@ def permutation_test_one_p(variability_scores, task_names, kinematics_list, mark
                 avg_group1 = np.mean(np.array(group1_matrices), axis=0)
                 avg_group2 = np.mean(np.array(group2_matrices), axis=0)
 
-                observed_rho, observed_p = permute(
+                observed_rho, p_permutation = permute(
                     avg_group1, avg_group2, task_markers, task, matrix_type,
                     kinematic, direction, result_base_path, correlation_method,
                     n_permutations
@@ -290,11 +296,12 @@ def permutation_test_one_p(variability_scores, task_names, kinematics_list, mark
                 fig_name = f'{matrix_type}_matrices_{direction}_{task}.png'
                 plotting.plot_avg_matrices(avg_group1, avg_group2, group1, group2, task_markers,
                                            task, direction, matrix_type, result_base_path,
-                                           observed_rho, observed_p, suptitle, fig_name)
+                                           observed_rho, p_permutation, suptitle, fig_name)
 
                 results[task][kinematic][direction] = {
                     'observed_rho': observed_rho,
-                    'observed_p': observed_p,
+                    'p_permutation': p_permutation,
+                    'n_permutations': n_permutations,
                     f'{group1}_n': len(group1_matrices),
                     f'{group2}_n': len(group2_matrices)
                 }
