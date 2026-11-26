@@ -1,90 +1,86 @@
 """
-select_subjects.py — Subject selection and control matching.
-=============================================================
+select_subjects.py — Subject selection and age matching.
+========================================================
 
-Subject IDs are returned in ``pp###`` format (e.g. ``'pp001'``).
+Subject IDs are ``<SUBJECT_ID_PREFIX><number, 3 digits>`` (e.g. ``'pp001'``);
+the number is the ``id`` column of the demographics file.
 """
 
-from typing import Literal
+
+def format_subject_id(number, prefix="pp"):
+    """Demographics ``id`` (e.g. ``8`` or ``"8-2"``) -> subject ID (``'pp008'``)."""
+    return f"{prefix}{int(str(number).split('-')[0]):03d}"
 
 
-def select_subjects_ids(demographics_df, diagnosis: str | list[str], run: None | Literal["off", "on"] = None) -> list[str]:
-    """Select subject IDs by diagnosis and, optionally, medication state.
-
-    Parameters
-    ----------
-    demographics_df : pandas.DataFrame
-        Demographic and diagnostic information, with columns ``id``,
-        ``med_state`` and one binary column per diagnosis.
-    diagnosis : str or list[str]
-        Diagnosis column(s) to filter by; a value of ``1`` indicates the
-        condition.
-    run : None or Literal["off", "on"], optional
-        Medication state to filter for. Only applied to diagnosis columns
-        containing ``"parkinson"``. Defaults to ``None`` (ignored).
-
-    Returns
-    -------
-    list[str]
-        Subject IDs in ``pp###`` format.
-    """
-    diagnosis = [diagnosis] if isinstance(diagnosis, str) else diagnosis
-    sub_ids = []
-    for d in diagnosis:
-        if ("parkinson" in d) and (run is not None):
-            sub_ids += demographics_df[(demographics_df[d]==1) & (demographics_df["med_state"]==run)]["id"].unique().tolist()
-        else:
-            sub_ids += demographics_df[(demographics_df[d]==1)]["id"].unique().tolist()
-
-    return [f"pp{int(s):>03d}" for s in sub_ids]  # pp001 format
+def subject_number(sub_id, prefix="pp"):
+    """Subject ID (``'pp008'``) -> demographics ``id`` number (``8``)."""
+    if not sub_id.startswith(prefix):
+        raise ValueError(f"Subject ID '{sub_id}' does not start with SUBJECT_ID_PREFIX '{prefix}'.")
+    return int(sub_id[len(prefix):])
 
 
-def make_control_group(demographics_df, control_ids: list[str], treatment_ids: list[str]):
-    """Select the oldest controls, as many as there are clinical subjects.
+def select_subjects_ids(demographics_df, columns, run=None, medication_column=None,
+                        prefix="pp") -> list[str]:
+    """Select subject IDs with a 1 in any of the given binary columns.
 
     Parameters
     ----------
     demographics_df : pandas.DataFrame
-        Demographic information, with columns ``id`` and ``age``.
-    control_ids : list[str]
-        IDs of all controls.
-    treatment_ids : list[str]
-        IDs of the clinical group (sets the group size).
+        Demographics table with an ``id`` column and the binary columns.
+    columns : str or list[str]
+        Binary column(s); a value of ``1`` marks membership. Several columns
+        are pooled (union).
+    run : str or None, optional
+        Medication condition to require (e.g. ``"on"``). Only applied if
+        ``medication_column`` is given.
+    medication_column : str or None, optional
+        Column holding the medication condition of each row.
+    prefix : str, optional
+        Subject ID prefix.
 
     Returns
     -------
     list[str]
-        Control subject IDs in ``pp###`` format.
+        Subject IDs, in the order of the demographics file, without duplicates.
     """
-    n_subs = len(treatment_ids)
+    columns = [columns] if isinstance(columns, str) else list(columns)
+    missing = [c for c in columns if c not in demographics_df.columns]
+    if missing:
+        raise KeyError(f"Column(s) {missing} not found in the demographics file "
+                       f"(available: {list(demographics_df.columns)}).")
 
-    # All controls sorted from oldest to youngest
-    demo_pp_ids = demographics_df["id"].apply(lambda x: f"pp{int(str(x).split('-')[0]):>03d}")
-    all_control_demographics_df = demographics_df[demo_pp_ids.isin(control_ids)].sort_values(by='age', ascending=False)
+    mask = (demographics_df[columns] == 1).any(axis=1)
+    if run is not None and medication_column is not None:
+        if medication_column not in demographics_df.columns:
+            raise KeyError(f"MEDICATION_COLUMN '{medication_column}' not found in the demographics file.")
+        mask &= demographics_df[medication_column].astype(str).str.lower() == str(run).lower()
 
-    # Match the size of the clinical group
-    matched_control_demographics_df = all_control_demographics_df[:n_subs]
+    ids = demographics_df.loc[mask, "id"].tolist()
+    out = []
+    for s in ids:
+        sid = format_subject_id(s, prefix)
+        if sid not in out:
+            out.append(sid)
+    return out
 
-    sub_ids = matched_control_demographics_df['id'].unique().tolist()
 
-    return [f"pp{int(s):>03d}" for s in sub_ids]  # pp001 format
-
-
-def age_match_controls(demographics_df, control_ids, treatment_ids):
+def age_match_controls(demographics_df, control_ids, treatment_ids, prefix="pp"):
     """Match controls to clinical subjects by minimising age difference.
 
     Greedy 1:1 nearest-neighbour matching without replacement: for each
     clinical subject (in the order given), the closest available control by
-    age is assigned.
+    age is assigned. Ties go to the control listed first in ``control_ids``.
 
     Parameters
     ----------
     demographics_df : pd.DataFrame
         Demographics table with columns ``id`` and ``age``.
     control_ids : list[str]
-        Pool of available control IDs (``pp###`` format).
+        Pool of available control IDs.
     treatment_ids : list[str]
-        Clinical group IDs (``pp###`` format). Sets the target size.
+        Clinical group IDs. Sets the target size.
+    prefix : str, optional
+        Subject ID prefix.
 
     Returns
     -------
@@ -92,23 +88,19 @@ def age_match_controls(demographics_df, control_ids, treatment_ids):
         Age-matched control IDs (same length as ``treatment_ids``, or fewer
         if not enough controls are available).
     """
-    def to_pp(x):
-        return f"pp{int(str(x).split('-')[0]):>03d}"
+    demo = demographics_df.copy()
+    demo['sub_id'] = demo['id'].apply(lambda x: format_subject_id(x, prefix))
 
-    demo_pp = demographics_df.copy()
-    demo_pp['pp_id'] = demo_pp['id'].apply(to_pp)
-
-    disease_ages = (demo_pp[demo_pp['pp_id'].isin(treatment_ids)]
-                    .set_index('pp_id')['age']
-                    .to_dict())
-    control_ages = (demo_pp[demo_pp['pp_id'].isin(control_ids)]
-                    .set_index('pp_id')['age']
-                    .to_dict())
+    disease_ages = (demo[demo['sub_id'].isin(treatment_ids)]
+                    .drop_duplicates('sub_id').set_index('sub_id')['age'].to_dict())
+    control_ages = (demo[demo['sub_id'].isin(control_ids)]
+                    .drop_duplicates('sub_id').set_index('sub_id')['age'].to_dict())
 
     if not disease_ages or not control_ages:
         return []
 
-    available = dict(control_ages)  # mutable pool
+    # Keep the order of control_ids so that ties are resolved reproducibly
+    available = {c: control_ages[c] for c in control_ids if c in control_ages}
     matched = []
 
     for sub_id in treatment_ids:

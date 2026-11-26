@@ -3,7 +3,7 @@ bids_data_loader.py — BIDS-structured OMC data loader.
 =======================================================
 
 Default implementation of :class:`DataLoader` for BIDS-formatted optical
-motion capture data. It navigates ``rawdata/sub-<id>/motion/`` and loads
+motion capture data. It navigates ``RAW_DATA_PATH/sub-<id>/motion/`` and loads
 the motion TSV file matching the subject ID, task name, tracking system and
 run condition.
 
@@ -15,6 +15,20 @@ import pandas as pd
 from src.data_utils.data_loader_interface import DataLoader
 
 
+def parse_bids_entities(filename: str) -> dict:
+    """``'sub-01_task-walk_run-on_tracksys-omc_motion.tsv'`` ->
+    ``{'sub': '01', 'task': 'walk', 'run': 'on', 'tracksys': 'omc',
+    'suffix': 'motion', 'extension': '.tsv'}``."""
+    stem, _, ext = filename.partition('.')
+    parts = stem.split('_')
+    entities = {'suffix': parts[-1], 'extension': f'.{ext}' if ext else ''}
+    for part in parts[:-1]:
+        key, sep, value = part.partition('-')
+        if sep:
+            entities[key] = value
+    return entities
+
+
 class BIDSDataLoader(DataLoader):
     """Load motion capture data from a BIDS-formatted directory tree.
 
@@ -23,27 +37,30 @@ class BIDSDataLoader(DataLoader):
         raw_data_path/
         └── sub-<sub_id>/
             └── motion/
-                └── sub-<sub_id>_task-<task>_[run-<run>_]tracksys-<sys>_motion.tsv
+                └── sub-<sub_id>_task-<task>[_run-<run>]_tracksys-<sys>_motion.tsv
 
-    The ``run-<on|off>`` token is present only for participants with a
-    medication condition; controls have no run token in their file names.
+    File names are matched on their BIDS entities (exact values, not
+    substrings). The ``run-<on|off>`` token is present only for participants
+    with a medication condition.
 
     Parameters
     ----------
-    base_path : Path or str
-        Root of the dataset (parent of ``rawdata/`` and ``derived_data/``).
     raw_data_path : Path or str
-        Path to the ``rawdata/`` directory.
+        Path to the raw data directory (``RAW_DATA_PATH``).
     """
 
     def load_raw_data(self, sub_id: str, task_name: str,
-                      tracksys: str, run: str) -> pd.DataFrame | None:
+                      tracksys: str, run: str | None) -> pd.DataFrame | None:
         """Load the motion TSV for one subject/task/tracksys/run.
 
-        Searches ``raw_data_path/sub-<sub_id>/motion/`` for a file whose name
-        contains ``sub_id``, ``task_name``, ``tracksys`` and ``'motion'``, and
-        either ``run-<run>`` or no run token at all (controls). The first
-        matching file is returned.
+        Looks in ``raw_data_path/sub-<sub_id>/motion/`` for a ``*_motion.tsv``
+        file with entities ``sub``, ``task`` and ``tracksys`` equal to the
+        requested values, and
+
+        - ``run`` given: ``run-<run>``; if there is none, a file without a
+          run entity;
+        - ``run`` is None: no run entity; if there is none, the only file
+          with a run entity (an error if there are several).
 
         Parameters
         ----------
@@ -67,15 +84,33 @@ class BIDSDataLoader(DataLoader):
             print(f"  Motion directory not found: {motion_dir}")
             return None
 
-        for file in motion_dir.iterdir():
-            fname = file.name
-            if (sub_id in fname and task_name in fname
-                    and tracksys in fname and 'motion' in fname):
-                if run and f'run-{run}' in fname:
-                    return pd.read_csv(file, sep='\t', header=0)
-                elif not any(f'run-{c}' in fname for c in ['on', 'off']):
-                    return pd.read_csv(file, sep='\t', header=0)
+        candidates = []
+        for file in sorted(motion_dir.iterdir()):
+            ent = parse_bids_entities(file.name)
+            if (ent.get('sub') == sub_id and ent.get('task') == task_name
+                    and ent.get('tracksys') == tracksys and ent['suffix'] == 'motion'
+                    and ent['extension'] == '.tsv'):
+                candidates.append((ent.get('run'), file))
 
-        print(f"  No motion file found for sub-{sub_id}, task-{task_name}, "
-              f"tracksys-{tracksys}, run-{run}")
-        return None
+        if run:
+            chosen = ([f for r, f in candidates if r == run]
+                      or [f for r, f in candidates if r is None])
+        else:
+            chosen = [f for r, f in candidates if r is None]
+            if not chosen:
+                chosen = [f for r, f in candidates]
+                if len(chosen) > 1:
+                    print(f"  Several run-* files and no file without run for sub-{sub_id}, "
+                          f"task-{task_name}: {[f.name for f in chosen]}. Skipping.")
+                    return None
+
+        if not chosen:
+            print(f"  No motion file found for sub-{sub_id}, task-{task_name}, "
+                  f"tracksys-{tracksys}, run-{run}")
+            return None
+        if len(chosen) > 1:
+            print(f"  Several matching files for sub-{sub_id}, task-{task_name}: "
+                  f"{[f.name for f in chosen]}. Skipping.")
+            return None
+
+        return pd.read_csv(chosen[0], sep='\t', header=0)

@@ -5,19 +5,23 @@ data_loader_interface.py — Abstract base class for data loading.
 The pipeline loads raw motion data through a ``DataLoader``. The default is
 ``BIDSDataLoader`` (``bids_data_loader.py``). To use pykinectome with a
 different data structure, subclass ``DataLoader``, implement
-``load_raw_data``, and use your class in ``calculate_all_kinectomes``
-(``src/kinectome.py``) in place of ``BIDSDataLoader``.
+``load_raw_data``, and select your class in ``config.py``::
+
+    from src.data_utils.my_loader import MyDataLoader
+    DATA_LOADER_CLASS = MyDataLoader
 
 Example (``src/data_utils/my_loader.py``)::
 
-    from src.data_utils.data_loader_interface import DataLoader
     import pandas as pd
+    from src.data_utils.data_loader_interface import DataLoader
 
     class MyDataLoader(DataLoader):
 
         def load_raw_data(self, sub_id, task_name, tracksys, run):
-            path = self.raw_data_path / sub_id / f"{task_name}.tsv"
-            return pd.read_csv(path, sep='\\t')
+            path = self.raw_data_path / sub_id / f"{task_name}.csv"
+            if not path.exists():
+                return None
+            return pd.read_csv(path)
 
 The contract
 ------------
@@ -25,13 +29,18 @@ The contract
 exist for the requested combination) where:
 
 - rows are time samples at the sampling rate ``config.FS``;
-- columns follow the naming convention ``<marker>_POS_<x|y|z>``;
+- columns are marker positions named ``<marker>_POS_<x|y|z>``, in the unit
+  ``config.POSITION_UNITS``, with z pointing up (vertical);
+- the markers of ``MARKER_LIST`` (or the members of ``MARKER_CLUSTERS``),
+  ``PELVIS_MARKERS`` and ``HEEL_MARKERS`` are present; with
+  ``TRIM_MODE = "cone"`` also the walkway cones ``start_1``, ``start_2``,
+  ``end_1``, ``end_2``;
 - NaN marks missing/occluded samples.
 
-The method receives ``sub_id``, ``task_name``, ``tracksys`` and ``run`` so
-it can build whatever file paths or queries your data format requires. If
-your data has no concept of ``tracksys`` or ``run``, ignore those
-parameters.
+The method receives ``sub_id``, ``task_name``, ``tracksys`` and ``run``
+(``None`` for participants without a medication condition) so it can build
+whatever file paths or queries your data format requires. If your data has no
+concept of ``tracksys`` or ``run``, ignore those parameters.
 """
 
 from abc import ABC, abstractmethod
@@ -45,19 +54,16 @@ class DataLoader(ABC):
 
     Parameters
     ----------
-    base_path : Path or str
-        Root directory of the dataset (``config.BASE_PATH``).
     raw_data_path : Path or str
         Root directory of the raw data files (``config.RAW_DATA_PATH``).
     """
 
-    def __init__(self, base_path: Path, raw_data_path: Path):
-        self.base_path = Path(base_path)
+    def __init__(self, raw_data_path: Path):
         self.raw_data_path = Path(raw_data_path)
 
     @abstractmethod
     def load_raw_data(self, sub_id: str, task_name: str,
-                      tracksys: str, run: str) -> pd.DataFrame:
+                      tracksys: str, run: str | None) -> pd.DataFrame | None:
         """Load raw motion capture data for one subject/task/run.
 
         Parameters

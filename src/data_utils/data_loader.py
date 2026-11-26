@@ -3,7 +3,8 @@ data_loader.py — Gait events and kinectome loading.
 ====================================================
 
 - ``detect_gait_events_from_data``: gait events from raw motion data.
-- ``load_kinectomes``: load saved kinectomes of one subject/task.
+- ``parse_kinectome_filename`` / ``load_kinectomes``: find and load saved
+  kinectomes of one subject/task.
 - ``exclude_markers_from_kinectome``: drop markers from a kinectome
   (analysis-time marker exclusion).
 - ``expand_marker_list``: per-direction marker labels for full kinectomes.
@@ -18,32 +19,22 @@ import pandas as pd
 from src.data_utils.detect_gait_events import detect_events_from_dataframe
 
 
-def detect_gait_events_from_data(data: pd.DataFrame, fs: float,
-                                  fc: float = 7.0,
-                                  mm_to_m: bool = True) -> pd.DataFrame:
+def detect_gait_events_from_data(data: pd.DataFrame, fs: float) -> pd.DataFrame:
     """Detect gait events from raw motion capture data (Bonci et al. 2022).
 
-    Initial contacts (ICs) are detected from the heel marker trajectories,
-    gated by the walkway cone markers.
+    Initial contacts (ICs) are detected from the heel marker trajectories
+    relative to the pelvis, along the walking direction. Settings from
+    ``config.py``: ``TRIM_MODE`` ("cone" = gate with the walkway cone markers
+    ``start_1/2``, ``end_1/2``), ``EVENT_FILTER_HZ``, ``POSITION_UNITS``,
+    ``HEEL_MARKERS``, ``PSIS_MARKERS``, ``PELVIS_MARKERS``.
 
     Parameters
     ----------
     data : pd.DataFrame
-        Raw motion capture data for one subject/task/run. Must contain:
-
-        - ``l_heel_POS_x``, ``l_heel_POS_y``, ``l_heel_POS_z``
-        - ``r_heel_POS_x``, ``r_heel_POS_y``, ``r_heel_POS_z``
-        - ``l_psis_POS_x``, ``r_psis_POS_x``  (pelvis reference)
-        - ``start_1_POS_x``, ``start_1_POS_y``, ``start_2_POS_x``, ``start_2_POS_y``
-        - ``end_1_POS_x``,   ``end_1_POS_y``,   ``end_2_POS_x``,   ``end_2_POS_y``
-
+        Raw motion capture data for one subject/task/run
+        (``<marker>_POS_<x|y|z>`` columns).
     fs : float
-        Sampling frequency in Hz (e.g. 200).
-    fc : float, optional
-        Low-pass filter cut-off frequency in Hz. Default 7 Hz, as in the
-        original Bonci et al. (2022) implementation.
-    mm_to_m : bool, optional
-        Convert marker positions from mm to m before processing. Default True.
+        Sampling frequency in Hz.
 
     Returns
     -------
@@ -56,16 +47,16 @@ def detect_gait_events_from_data(data: pd.DataFrame, fs: float,
     Raises
     ------
     KeyError
-        If the walkway cone marker columns are missing.
+        If ``TRIM_MODE="cone"`` and the cone marker columns are missing.
     ValueError
-        If no heel crosses the start line.
-
-    See Also
-    --------
-    src.data_utils.detect_gait_events : Bonci et al. (2022) implementation.
+        If no heel crosses the start line, or no pelvis marker is available.
     """
+    from config import (EVENT_FILTER_HZ, HEEL_MARKERS, PELVIS_MARKERS, POSITION_UNITS,
+                        PSIS_MARKERS, TRIM_MODE)
     results, frame_start, frame_end = detect_events_from_dataframe(
-        data, fs=fs, fc=fc, mm_to_m=mm_to_m
+        data, fs=fs, fc=EVENT_FILTER_HZ, mm_to_m=(POSITION_UNITS == "mm"),
+        use_cones=(TRIM_MODE == "cone"), heel_markers=HEEL_MARKERS,
+        psis_markers=PSIS_MARKERS, pelvis_markers=PELVIS_MARKERS,
     )
 
     rows = [
@@ -86,13 +77,48 @@ def detect_gait_events_from_data(data: pd.DataFrame, fs: float,
     return events_df
 
 
-def load_kinectomes(base_path, sub_id, task_name, tracksys, run, kinematics,
+_KINECTOME_FILE_RE = re.compile(
+    r'^sub-(?P<sub>[^_]+)_task-(?P<task>[^_]+)(?:_run-(?P<run>[^_]+))?'
+    r'_tracksys-(?P<tracksys>[^_]+)_(?P<kinematics>[^_]+)'
+    r'_kinct(?P<start>\d+)-(?P<end>\d+)_(?P<method>time_lag|[^_]+?)(?P<full>_full)?\.npy$'
+)
+
+
+def parse_kinectome_filename(filename):
+    """Parse a kinectome file name written by Step 1.
+
+    Format: ``sub-<id>_task-<task>[_run-<run>]_tracksys-<sys>_<kinematics>
+    _kinct<start>-<end>_<method>[_full].npy``, where ``<method>`` is
+    ``pears``, ``cross``, ``dcor`` or ``time_lag`` (lag matrices of ``cross``).
+
+    Returns
+    -------
+    dict or None
+        Keys ``sub``, ``task``, ``run`` (None if absent), ``tracksys``,
+        ``kinematics``, ``start``, ``end``, ``method``, ``full`` (bool) and
+        ``kind`` (``'corr'`` or ``'lag'``); None if the name does not match.
+    """
+    m = _KINECTOME_FILE_RE.match(filename)
+    if m is None:
+        return None
+    info = m.groupdict()
+    info['start'] = int(info['start'])
+    info['end'] = int(info['end'])
+    info['full'] = info['full'] is not None
+    info['kind'] = 'lag' if info['method'] == 'time_lag' else 'corr'
+    return info
+
+
+def load_kinectomes(kinectome_dir, sub_id, task_name, tracksys, run, kinematics,
                     full, correlation_method):
     """Load the saved kinectomes of one subject/task, sorted by gait cycle onset.
 
+    File names are matched exactly on every entity (task, run, tracking
+    system, kinematics, correlation method, full/directional).
+
     Parameters
     ----------
-    base_path : str or Path
+    kinectome_dir : str or Path
         Kinectome folder (``KINECTOME_SAVE_PATH``), containing one
         ``sub-<id>/`` folder per subject with the ``.npy`` files.
     sub_id : str
@@ -102,7 +128,10 @@ def load_kinectomes(base_path, sub_id, task_name, tracksys, run, kinematics,
     tracksys : str
         Tracking system (e.g. ``'omc'``).
     run : str or None
-        Run condition (``'on'``, ``'off'``, or ``None`` for controls).
+        Medication condition (``'on'``/``'off'``), or ``None`` for subjects
+        without one (controls). If no file with the requested condition
+        exists, files without a run token are used; for ``run=None``, files
+        with any run token are used if none without exists.
     kinematics : str
         Kinematic signal (e.g. ``'acc'``).
     full : bool
@@ -116,73 +145,38 @@ def load_kinectomes(base_path, sub_id, task_name, tracksys, run, kinematics,
         Kinectome arrays sorted by gait cycle onset, or None if no matching
         files are found.
     """
-    try:
-        kinectome_dir = Path(base_path) / f'sub-{sub_id}'
-
-        if not kinectome_dir.exists():
-            return None
-
-        file_list = [f.name for f in kinectome_dir.iterdir() if f.suffix == '.npy']
-
-        # Tokens that must all appear in the file name
-        base_tokens = [task_name, tracksys, kinematics, correlation_method]
-        if full:
-            base_tokens.append('full')
-
-        # Tokens that must NOT appear
-        excl = []
-        if not full:
-            excl.append('full')
-
-        def matches(f, run_token=None):
-            tokens = base_tokens + ([run_token] if run_token else [])
-            return (all(x in f for x in tokens)
-                    and all(x not in f for x in excl)
-                    and (not run_token or not any(f"run-{r}" in f for r in ['on', 'off'] if r != run_token)))
-
-        if run:
-            # Try with run token first (clinical subjects)
-            relevant_files = [f for f in file_list if matches(f, run_token=run)]
-            # Fall back to no run token (in case subject was saved without it)
-            if not relevant_files:
-                relevant_files = [f for f in file_list if matches(f)
-                                  and not any(f"run-{r}" in f for r in ['on', 'off'])]
-        else:
-            # Controls — no run token in file name
-            relevant_files = [f for f in file_list if matches(f)
-                              and not any(f"run-{r}" in f for r in ['on', 'off'])]
-            # Fall back: if nothing found without run token, try with any run token
-            if not relevant_files:
-                relevant_files = [f for f in file_list if matches(f)]
-
-        sorted_files = sorted(relevant_files, key=lambda f: extract_onset_indices(f)[0])
-
-        if not sorted_files:
-            return None
-
-        return [np.load(kinectome_dir / f) for f in sorted_files]
-
-    except (FileNotFoundError, OSError):
+    sub_dir = Path(kinectome_dir) / f'sub-{sub_id}'
+    if not sub_dir.exists():
         return None
+
+    candidates = []
+    for f in sub_dir.iterdir():
+        info = parse_kinectome_filename(f.name)
+        if (info is not None and info['kind'] == 'corr' and info['sub'] == sub_id
+                and info['task'] == task_name and info['tracksys'] == tracksys
+                and info['kinematics'] == kinematics and info['method'] == correlation_method
+                and info['full'] == bool(full)):
+            candidates.append((info, f))
+
+    if run:
+        selected = [c for c in candidates if c[0]['run'] == run]
+        if not selected:
+            selected = [c for c in candidates if c[0]['run'] is None]
+    else:
+        selected = [c for c in candidates if c[0]['run'] is None]
+        if not selected:
+            selected = candidates
+
+    if not selected:
+        return None
+
+    selected.sort(key=lambda c: (c[0]['start'], c[0]['end']))
+    return [np.load(f) for _, f in selected]
 
 
 def extract_onset_indices(filename):
-    """Extract the gait cycle bounds from a kinectome file name.
-
-    Kinectome files encode the gait cycle as ``kinct<start>-<end>``.
-
-    Parameters
-    ----------
-    filename : str
-        Kinectome file name (e.g.
-        ``sub-pp001_task-walkStroop_tracksys-omc_acc_kinct1234-1456_pears_full.npy``).
-
-    Returns
-    -------
-    tuple[int, int] or tuple[None, None]
-        ``(start_frame, end_frame)``, or ``(None, None)`` if the pattern is
-        not found.
-    """
+    """Extract the gait cycle bounds ``(start, end)`` from a kinectome file
+    name (``...kinct<start>-<end>...``), or ``(None, None)``."""
     match = re.search(r'kinct(\d+)-(\d+)', filename)
     if match:
         return int(match.group(1)), int(match.group(2))
@@ -191,35 +185,50 @@ def extract_onset_indices(filename):
 
 def exclude_markers_from_kinectome(kinectome: np.ndarray, marker_list: list,
                                     exclude: list) -> tuple:
-    """Remove specified markers from a kinectome matrix.
+    """Remove markers from a kinectome matrix.
 
-    Drops the rows and columns of the excluded markers. Works for both 2D
-    (full kinectome) and 3D (n_markers x n_markers x 3 directions) arrays.
+    Works for directional kinectomes (``(n, n, 3)``) and for full kinectomes
+    (``(3n, 3n)``, marker-major with AP/ML/V per marker). For a full
+    kinectome, ``marker_list`` may hold either the ``n`` marker names (each
+    marker's three rows are removed together) or the ``3n`` per-direction
+    labels.
+
+    The function never modifies its inputs. When reducing several kinectomes,
+    always pass the ORIGINAL ``marker_list``, not the list returned for the
+    previous kinectome.
 
     Parameters
     ----------
     kinectome : np.ndarray
-        Kinectome matrix of shape ``(n, n)`` or ``(n, n, 3)``.
+        Kinectome matrix.
     marker_list : list[str]
-        Ordered marker names corresponding to kinectome rows/columns.
+        Marker labels of the rows/columns (see above).
     exclude : list[str]
-        Marker names to remove.
+        Labels to remove (same naming as ``marker_list``).
 
     Returns
     -------
     kinectome_reduced : np.ndarray
-        Kinectome with excluded markers removed.
     marker_list_reduced : list[str]
-        Marker list with excluded markers removed.
+        ``marker_list`` without the excluded labels (same naming as the input).
     """
-    keep_idx = [i for i, m in enumerate(marker_list) if m not in exclude]
-    marker_list_reduced = [marker_list[i] for i in keep_idx]
+    n = kinectome.shape[0]
+    marker_list = list(marker_list)
+    keep = [i for i, m in enumerate(marker_list) if m not in exclude]
+    marker_list_reduced = [marker_list[i] for i in keep]
+
+    if n == len(marker_list):
+        keep_idx = keep
+    elif n == 3 * len(marker_list) and kinectome.ndim == 2:
+        keep_idx = [3 * i + d for i in keep for d in range(3)]
+    else:
+        raise ValueError(f"Kinectome of shape {kinectome.shape} does not match "
+                         f"{len(marker_list)} marker labels.")
 
     if kinectome.ndim == 2:
         kinectome_reduced = kinectome[np.ix_(keep_idx, keep_idx)]
     else:
-        kinectome_reduced = kinectome[np.ix_(keep_idx, keep_idx,
-                                             list(range(kinectome.shape[2])))]
+        kinectome_reduced = kinectome[np.ix_(keep_idx, keep_idx, list(range(kinectome.shape[2])))]
     return kinectome_reduced, marker_list_reduced
 
 
@@ -248,3 +257,23 @@ def expand_marker_list(marker_list):
             expanded_list.append(new_marker_name)
 
     return expanded_list
+
+def kinectome_cache_key(kinectome_dir, sub_ids):
+    """Short hash identifying the saved kinectome files of ``sub_ids``.
+
+    Changes whenever a kinectome file of one of these subjects is added,
+    removed or rewritten (name, size, modification time), or the kinectome
+    folder changes. Include it in the key of any cached analysis result so
+    that re-running Step 1 invalidates the cache.
+    """
+    import hashlib
+    h = hashlib.sha1(str(Path(kinectome_dir).resolve()).encode())
+    for sub_id in sorted(set(sub_ids)):
+        sub_dir = Path(kinectome_dir) / f'sub-{sub_id}'
+        if not sub_dir.exists():
+            continue
+        for f in sorted(sub_dir.iterdir()):
+            if f.suffix == '.npy':
+                st = f.stat()
+                h.update(f"{f.name}:{st.st_size}:{int(st.st_mtime)}".encode())
+    return h.hexdigest()[:16]

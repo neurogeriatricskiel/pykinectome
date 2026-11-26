@@ -4,7 +4,7 @@ main.py — Run the pykinectome pipeline.
 
 All settings, including which steps run, are in ``config.py``:
 
-    python main.py
+    uv run python main.py
 
 Steps
 -----
@@ -24,8 +24,17 @@ Step 1 only needs to run once per kinectome type; all other steps read the
 saved kinectomes and can run in any combination.
 """
 
+import sys
+from pathlib import Path
+
+# Console output contains non-ASCII characters (arrows, dashes); make sure
+# printing them never fails on Windows consoles or redirected output.
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+
+import config  # noqa: E402
 from config import (
-    BASE_PATH,
     CLUSTERING_METHOD,
     COMMUNITY_THRESHOLD,
     CONSENSUS_COMMUNITIES,
@@ -74,6 +83,7 @@ from src import (
 )
 from src.data_utils import plotting
 from src.data_utils.demographics_statistics import compare_group_demographics
+from src.data_utils.groups import CONTROL_GROUP, clinical_group_name
 
 
 def _header(title):
@@ -82,36 +92,110 @@ def _header(title):
     print("=" * 78)
 
 
-def _check_task_settings():
-    """Stop before any computation if an enabled step names a task that is not
-    in TASK_NAMES (every analysis uses only the tasks in TASK_NAMES)."""
+def check_settings():
+    """Stop before any computation if the settings in config.py do not fit
+    together. Collects every problem and raises one ValueError listing them."""
     problems = []
+    analyses = (RUN_EXAMPLE_KINECTOME or RUN_DEMOGRAPHICS or RUN_KINECTOME_CHARACTERISTICS
+                or RUN_PATTERNS or RUN_PATTERN_TASK_COMPARISON or RUN_MODULARITY
+                or RUN_CENTRALITY or RUN_TDA or RUN_TDA_FINGERPRINT)
+
+    # ── Paths ────────────────────────────────────────────────────────────────
+    if not Path(config.DEMOGRAPHICS_PATH).exists():
+        problems.append(f"DEMOGRAPHICS_PATH does not exist: {config.DEMOGRAPHICS_PATH}")
+    if RUN_KINECTOMES and not Path(RAW_DATA_PATH).exists():
+        problems.append(f"RAW_DATA_PATH does not exist: {RAW_DATA_PATH}")
+    if analyses and not RUN_KINECTOMES and not Path(KINECTOME_SAVE_PATH).exists():
+        problems.append(f"KINECTOME_SAVE_PATH does not exist: {KINECTOME_SAVE_PATH} "
+                        f"(run Step 1 first)")
+
+    # ── Choices ──────────────────────────────────────────────────────────────
+    choices = {
+        "GROUP_MODE": (config.GROUP_MODE, ("auto", "manual")),
+        "TRIM_MODE": (config.TRIM_MODE, ("cone", "none")),
+        "CORRELATION": (CORRELATION, ("pears", "cross", "dcor")),
+        "POSITION_UNITS": (config.POSITION_UNITS, ("mm", "m")),
+        "AFFECTED_SIDE_DEFAULT": (config.AFFECTED_SIDE_DEFAULT, ("left", "right")),
+        "CLUSTERING_METHOD": (CLUSTERING_METHOD, ("louvain",)),
+    }
+    for name, (value, allowed) in choices.items():
+        if value not in allowed:
+            problems.append(f"{name} = {value!r}; choose one of {allowed}")
+    for k in KINEMATICS:
+        if k not in ("pos", "vel", "acc"):
+            problems.append(f"KINEMATICS contains {k!r}; choose from 'pos', 'vel', 'acc'")
+
+    # ── One kinematic signal / run / tracking system per analysis ───────────
+    if analyses:
+        for name, value in (("RUN", RUN), ("KINEMATICS", KINEMATICS),
+                            ("TRACKING_SYSTEMS", TRACKING_SYSTEMS)):
+            if len(value) != 1:
+                problems.append(f"{name} = {value}: the analysis steps need exactly one entry "
+                                f"(Step 1 alone may use several)")
+
+    # ── Tasks ────────────────────────────────────────────────────────────────
+    for t in TASK_NAMES:
+        if "_" in t or "-" in t:
+            problems.append(f"Task name {t!r} contains '_' or '-' (not allowed in file names)")
     if RUN_EXAMPLE_KINECTOME and PLOT_TASK not in TASK_NAMES:
-        problems.append(f"PLOT_TASK = '{PLOT_TASK}' (Step 1b)")
+        problems.append(f"PLOT_TASK = '{PLOT_TASK}' (Step 1b) is not in TASK_NAMES")
     if RUN_PATTERN_TASK_COMPARISON:
-        for name, task in (("TASK_COMPARE_A", TASK_COMPARE_A),
-                           ("TASK_COMPARE_B", TASK_COMPARE_B),
+        for name, task in (("TASK_COMPARE_A", TASK_COMPARE_A), ("TASK_COMPARE_B", TASK_COMPARE_B),
                            ("PATTERN_TASK_TEMPLATE", PATTERN_TASK_TEMPLATE)):
-            if task is not None and task not in TASK_NAMES:
-                problems.append(f"{name} = '{task}' (Step 3b)")
+            if task not in TASK_NAMES:
+                problems.append(f"{name} = '{task}' (Step 3b) is not in TASK_NAMES")
+        if not config.MATCH_SUBJECTS_ACROSS_TASKS:
+            problems.append("Step 3b needs MATCH_SUBJECTS_ACROSS_TASKS = True")
+        if (sorted(EXCLUDE_MARKERS_BY_TASK.get(TASK_COMPARE_A))
+                != sorted(EXCLUDE_MARKERS_BY_TASK.get(TASK_COMPARE_B))):
+            problems.append(f"Step 3b needs the same markers in {TASK_COMPARE_A} and "
+                            f"{TASK_COMPARE_B}: set EXCLUDE_LIKE_TASK")
+
+    # ── Markers ──────────────────────────────────────────────────────────────
+    if len(MARKER_LIST_AFFECT) != len(MARKER_LIST):
+        problems.append(f"MARKER_LIST_AFFECT has {len(MARKER_LIST_AFFECT)} names but MARKER_LIST "
+                        f"has {len(MARKER_LIST)} markers")
+    if len(set(MARKER_LIST_AFFECT)) != len(MARKER_LIST_AFFECT):
+        problems.append("MARKER_LIST_AFFECT contains duplicate names")
+    for m in MARKER_LIST:
+        if m[:2] in ("l_", "r_") and ("r_" if m[:2] == "l_" else "l_") + m[2:] not in MARKER_LIST:
+            problems.append(f"MARKER_LIST: '{m}' has no partner on the other side")
+    known = set(MARKER_LIST_AFFECT)
+    named = {"EXCLUDE_MARKERS_BY_TASK": {m for t in EXCLUDE_MARKERS_BY_TASK
+                                         for m in EXCLUDE_MARKERS_BY_TASK.raw(t)},
+             "CONSENSUS_COMMUNITIES": set().union(*CONSENSUS_COMMUNITIES),
+             "PERMUTATION_BODY_PARTS": set().union(*map(set, config.PERMUTATION_BODY_PARTS.values()))}
+    for name, markers in named.items():
+        unknown = sorted(markers - known)
+        if unknown:
+            problems.append(f"{name} uses names that are not in MARKER_LIST_AFFECT: {unknown}")
+
+    # ── Analysis settings ────────────────────────────────────────────────────
+    if config.GRAPH_WEIGHT_OFFSET < 1:
+        problems.append("GRAPH_WEIGHT_OFFSET must be >= 1 (all edge weights >= 0)")
+    if config.TDA_INFINITY_SENTINEL <= 1:
+        problems.append("TDA_INFINITY_SENTINEL must be > 1")
+    if RUN_PATTERNS or RUN_PATTERN_TASK_COMPARISON:
+        valid = (CONTROL_GROUP, clinical_group_name(DIAGNOSIS))
+        if config.PATTERN_REFERENCE_GROUP not in valid:
+            problems.append(f"PATTERN_REFERENCE_GROUP = '{config.PATTERN_REFERENCE_GROUP}'; "
+                            f"choose one of {valid}")
+
     if problems:
-        raise ValueError(
-            f"These settings name tasks that are not in TASK_NAMES {TASK_NAMES}:\n  "
-            + "\n  ".join(problems)
-            + "\nAdd the task to TASK_NAMES, pick another task, or switch the step off."
-        )
+        raise ValueError("Please fix these settings in config.py:\n  - " + "\n  - ".join(problems))
 
 
 def main() -> None:
 
-    _check_task_settings()
+    check_settings()
+    print(f"Results folder: {RESULT_BASE_PATH.resolve()}")
 
     # ── Step 1: kinectomes ───────────────────────────────────────────────────
     if RUN_KINECTOMES:
         _header("Step 1 — Kinectomes")
         kinectome.calculate_all_kinectomes(
             DIAGNOSIS, KINEMATICS, TASK_NAMES, TRACKING_SYSTEMS, RUN, PD_ON,
-            RAW_DATA_PATH, FS, BASE_PATH, MARKER_LIST, FULL, CORRELATION,
+            RAW_DATA_PATH, FS, MARKER_LIST, FULL, CORRELATION,
         )
 
     # ── Step 1b: example kinectome ───────────────────────────────────────────
@@ -135,7 +219,7 @@ def main() -> None:
         _header("Step 2 — Kinectome characteristics")
         kinectome_characteristics.compare_between_groups(
             DIAGNOSIS, KINEMATICS, TASK_NAMES, TRACKING_SYSTEMS, RUN, PD_ON,
-            BASE_PATH, MARKER_LIST_AFFECT, RESULT_BASE_PATH, FULL, CORRELATION,
+            MARKER_LIST_AFFECT, RESULT_BASE_PATH, FULL, CORRELATION,
         )
 
     # ── Step 3: coordination patterns ────────────────────────────────────────
@@ -143,7 +227,7 @@ def main() -> None:
         _header("Step 3 — Coordination patterns")
         patterns.patterns_main(
             MARKER_LIST_AFFECT, DIAGNOSIS, KINEMATICS, TASK_NAMES, TRACKING_SYSTEMS,
-            RUN, PD_ON, BASE_PATH, RESULT_BASE_PATH, FULL, CORRELATION,
+            RUN, PD_ON, RESULT_BASE_PATH, FULL, CORRELATION,
         )
 
     # ── Step 3b: paired task comparison of the patterns ──────────────────────
@@ -151,7 +235,7 @@ def main() -> None:
         _header(f"Step 3b — Patterns: {TASK_COMPARE_A} vs {TASK_COMPARE_B}")
         patterns.compare_patterns_between_tasks(
             MARKER_LIST_AFFECT, DIAGNOSIS, KINEMATICS, TASK_NAMES, TRACKING_SYSTEMS,
-            RUN, PD_ON, BASE_PATH, RESULT_BASE_PATH, FULL, CORRELATION,
+            RUN, PD_ON, RESULT_BASE_PATH, FULL, CORRELATION,
             task_a=TASK_COMPARE_A, task_b=TASK_COMPARE_B,
             template_task=PATTERN_TASK_TEMPLATE,
             n_permutations=TASK_COMPARE_N_PERMUTATIONS, random_seed=TASK_COMPARE_SEED,
@@ -162,7 +246,7 @@ def main() -> None:
         _header("Step 4 — Modularity")
         modularity.modularity_main(
             DIAGNOSIS, KINEMATICS, TASK_NAMES, TRACKING_SYSTEMS, RUN, PD_ON,
-            BASE_PATH, MARKER_LIST_AFFECT, RESULT_BASE_PATH, FULL, CORRELATION,
+            MARKER_LIST_AFFECT, RESULT_BASE_PATH, FULL, CORRELATION,
             COMMUNITY_THRESHOLD, CLUSTERING_METHOD, CONSENSUS_COMMUNITIES,
         )
 
@@ -171,8 +255,7 @@ def main() -> None:
         _header("Step 5 — Centrality")
         centrality.centrality_main(
             DIAGNOSIS, KINEMATICS, TASK_NAMES, TRACKING_SYSTEMS, RUN, PD_ON,
-            BASE_PATH, MARKER_LIST_AFFECT, RESULT_BASE_PATH, FULL,
-            CORRELATION, CONSENSUS_COMMUNITIES,
+            MARKER_LIST_AFFECT, RESULT_BASE_PATH, FULL, CORRELATION, CONSENSUS_COMMUNITIES,
         )
 
     # ── Step 6a: TDA — persistent homology and group comparison ──────────────
@@ -180,15 +263,15 @@ def main() -> None:
         _header("Step 6a — TDA: persistent homology")
         tda_kinectome.tda_main(
             DIAGNOSIS, KINEMATICS, TASK_NAMES, TRACKING_SYSTEMS, RUN, PD_ON,
-            BASE_PATH, MARKER_LIST_AFFECT, RESULT_BASE_PATH, FULL, CORRELATION,
+            MARKER_LIST_AFFECT, RESULT_BASE_PATH, FULL, CORRELATION,
         )
 
     # ── Step 6b: TDA — fingerprinting ────────────────────────────────────────
     if RUN_TDA_FINGERPRINT:
-        _header("Ste p 6b — TDA: fingerprinting")
+        _header("Step 6b — TDA: fingerprinting")
         tda_kinectome.tda_fingerprint_main(
             DIAGNOSIS, KINEMATICS, TASK_NAMES, TRACKING_SYSTEMS, RUN, PD_ON,
-            BASE_PATH, MARKER_LIST_AFFECT, RESULT_BASE_PATH, FULL, CORRELATION,
+            MARKER_LIST_AFFECT, RESULT_BASE_PATH, FULL, CORRELATION,
         )
 
 
