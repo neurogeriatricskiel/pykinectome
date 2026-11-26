@@ -4,36 +4,31 @@ from pathlib import Path
 import matplotlib as mpl
 mpl.use('Agg')  # Use a non-interactive backend
 import matplotlib.pyplot as plt
-import scipy.cluster.hierarchy as sch
-from scipy.spatial.distance import squareform, pdist
 import networkx as nx
 import os
 from src.data_utils.data_loader import expand_marker_list, load_kinectomes
+from src.data_utils.groups import CONTROL_GROUP
 from matplotlib.patches import Rectangle
-from tqdm import tqdm
 import matplotlib.gridspec as gridspec
 
 
 def plot_avg_matrices(avg_group1, avg_group2, group1, group2, marker_list, task, direction, matrix_type, result_base_path, rho, p_value, suptitle, figname):
     
-    """Plots the average or std of the kinectomes based on task and direction"""
-    
-    # Define marker ordering
+    """Plot the two group kinectomes (average or std) side by side.
+
+    The control group (``group2``) is drawn on the left, the clinical group
+    (``group1``) on the right; each panel is titled with its group name.
+    """
     ordered_marker_list = marker_list
-    index_map = {marker: i for i, marker in enumerate(marker_list)}
-    new_order = [index_map[m] for m in ordered_marker_list]
-    
-    # Reorder matrices
-    reordered_group1 = avg_group1[np.ix_(new_order, new_order)]
-    reordered_group2 = avg_group2[np.ix_(new_order, new_order)]
-    
+    reordered_group1 = avg_group1
+    reordered_group2 = avg_group2
+
     # Create triangular masks (keep only lower triangle)
     mask = np.triu(np.ones_like(reordered_group1, dtype=bool), k=1)
-    
+
     # Find global min/max for consistent color scaling
     global_min = min(np.min(reordered_group1), np.min(reordered_group2))
     global_max = max(np.max(reordered_group1), np.max(reordered_group2))
-    print(f"  [plot_avg_matrices] {matrix_type}/{direction}/{task}: min={global_min:.3f}, max={global_max:.3f}, has_neg={(global_min < 0)}")
     
     # Create figure with gridspec for better control
     fig = plt.figure(figsize=(12, 6))
@@ -44,7 +39,7 @@ def plot_avg_matrices(avg_group1, avg_group2, group1, group2, marker_list, task,
     ax2 = fig.add_subplot(gs[0, 1])
     cbar_ax = fig.add_subplot(gs[0, 2])
     
-    # Plot Control group (left)
+    # Control group (left)
     im1 = sns.heatmap(reordered_group2, 
                       mask=mask,
                       cmap='coolwarm', 
@@ -55,11 +50,11 @@ def plot_avg_matrices(avg_group1, avg_group2, group1, group2, marker_list, task,
                       yticklabels=ordered_marker_list, 
                       ax=ax1,
                       cbar=False)
-    ax1.set_title(f'{"Controls" if group2 else ""}')
+    ax1.set_title(str(group2) if group2 else "")
     ax1.set_xticklabels(ordered_marker_list, rotation=90)
     ax1.set_yticklabels(ordered_marker_list, rotation=0)
     
-    # Plot Parkinson's group (right)
+    # Clinical group (right)
     im2 = sns.heatmap(reordered_group1, 
                       mask=mask,
                       cmap='coolwarm', 
@@ -70,7 +65,7 @@ def plot_avg_matrices(avg_group1, avg_group2, group1, group2, marker_list, task,
                       yticklabels=False,  # Remove y-labels from right plot
                       ax=ax2,
                       cbar=False)
-    ax2.set_title(f'{"PD" if group1 else ""}')
+    ax2.set_title(str(group1) if group1 else "")
     ax2.set_xticklabels(ordered_marker_list, rotation=90)
     
     # Add single colorbar using the actual heatmap data
@@ -139,12 +134,7 @@ def visualise_allegiance_matrix_with_communities(allegiance_matrix, communities,
                      yticklabels=reordered_labels,
                      cbar_kws={'label': 'Allegiance Probability'})
     
-    # # Add community separation lines
-    # for boundary in community_boundaries[1:-1]:  # Skip first (0) and last boundary
-    #     ax.axhline(y=boundary, color='red', linewidth=2)
-    #     ax.axvline(x=boundary, color='red', linewidth=2)
-
-    # # Add boxes around each community
+    # Add boxes around each community
     for i in range(len(community_boundaries) - 1):
         # Get the start and end index for the current community
         start_idx = community_boundaries[i]
@@ -174,7 +164,6 @@ def visualise_allegiance_matrix_with_communities(allegiance_matrix, communities,
         
         # Add text annotation for community
         ax.text(mid_point, -1, f'Community{i+1}', ha='center', va='top', fontweight='bold', fontsize=12)
-        # ax.text(-1, mid_point, f'Community{i+1}', ha='right', va='center', fontweight='bold', fontsize=12, rotation=90)
     
     plt.title(f"Allegiance Matrix - {group} group during {task_name} in {direction} direction ({kinematic} data)\n"
               f"Communities: {len(communities)} detected", fontsize=16, y=1.05)
@@ -196,545 +185,10 @@ def visualise_allegiance_matrix_with_communities(allegiance_matrix, communities,
     
     print(f"Saved community-ordered allegiance matrix: {save_path}")
 
-def visualise_allegiance_matrix(allegiance_matrix, marker_list, group, task_name, kinematic, direction, result_base_path, correlation_method, full):
-    """
-    Plot allegiance matrix with hierarchical clustering to reorder markers based on correlation values.
-    
-    Parameters:
-    -----------
-    allegiance_matrix : numpy.ndarray
-        The allegiance matrix to visualize
-    marker_list : list
-        List of marker names corresponding to the rows/columns of the allegiance matrix
-    group : str
-        Group name (e.g., 'Parkinson', 'Control')
-    task_name : str
-        Task name (e.g., 'walkPreferred')
-    kinematic : str
-        Kinematic type (e.g., 'acc', 'vel')
-    direction : str
-        Direction (e.g., 'AP', 'ML', 'V')
-    result_base_path : str or Path
-        Base path for saving results
-    """
-       
-    ma_markers = [m for m in marker_list if m.endswith('_la')]
-    la_markers = [m for m in marker_list if m.endswith('_ma')]
-    middle_markers = ['head', 'ster']
-    ordered_marker_list = middle_markers + ma_markers + la_markers
-
-    # relabel the markers if analysing the full matrix (66x66)
-    if allegiance_matrix.shape != (len(marker_list),len(marker_list)):
-        marker_list = expand_marker_list(marker_list)
-        ordered_marker_list = expand_marker_list(ordered_marker_list)   
- 
-
-    # Get new indices based on the ordered list
-    index_map = {marker: i for i, marker in enumerate(marker_list)}
-    new_order = [index_map[m] for m in ordered_marker_list] 
-
-    # Reorder rows and columns
-    reordered_matrix = allegiance_matrix[np.ix_(new_order, new_order)]
-
-    # Visualize
-    plt.figure(figsize=(15, 12))
-    sns.heatmap(reordered_matrix, cmap="viridis", xticklabels=ordered_marker_list, yticklabels=ordered_marker_list)
-    plt.title(f"Allegiance Matrix of {group} group during {task_name} in {direction} direction ({kinematic} data)",
-              fontsize=18, y=1.05)
-
-    # Define result path
-    result_folder = Path(result_base_path) / "allegiance_matrices"
-    result_folder.mkdir(parents=True, exist_ok=True)
-
-    # Define save path for the figure
-    save_path = result_folder / f"avg_allegiance_matrices_{group}_{task_name}_{kinematic}_{correlation_method}{'_full' if full else direction}.png"
-    plt.tight_layout()
-    plt.savefig(save_path, dpi=600)
- 
-def plot_correlation_heatmap(corr_matrix, marker_list, title='Maximum Cross-Correlation', result_base_path='results'):
-    """Plot a heatmap of the correlation matrix"""
-    plt.figure(figsize=(12, 10))
-    sns.heatmap(corr_matrix, annot=True, cmap='coolwarm', 
-    xticklabels=marker_list, yticklabels=marker_list)
-    plt.title(title)
-    plt.tight_layout()
-
-    result_folder = Path(result_base_path) / "cross_corr_matrices"
-
-    # Create the folder if it does not exist
-    result_folder.mkdir(parents=True, exist_ok=True)
-
-    # Define the save path for the figure
-    save_path = result_folder / f"crosscorr_heatmap.png"
-
-    plt.savefig(save_path, dpi = 600)
-
-def plot_lag_heatmap(lag_matrix, markers_list, title='Time Lag at Maximum Correlation', result_base_path='results'):
-    """Plot a heatmap of the lag matrix"""
-    plt.figure(figsize=(12, 10))
-    sns.heatmap(np.round(lag_matrix, 1), annot=True, cmap='coolwarm', 
-                xticklabels=markers_list, yticklabels=markers_list)
-    plt.title(title)
-    plt.tight_layout()
-        # Define result path
-    result_folder = Path(result_base_path) / "cross_corr_matrices"
-
-    # Create the folder if it does not exist
-    result_folder.mkdir(parents=True, exist_ok=True)
-
-    # Define the save path for the figure
-    save_path = result_folder / f"lag_heatmap.png"
-
-    plt.savefig(save_path, dpi = 600)
-
-def draw_graph_with_weights(G, result_base_path='results'):
-    """Visualizes the graph with edge weights."""
-    pos = nx.spring_layout(G)
-    plt.figure(figsize=(8, 6))
-    nx.draw(G, pos, with_labels=True, node_color='lightblue', edge_color='gray', node_size=500, font_size=10)
-    edge_labels = {(i, j): f"{G[i][j]['weight']:.2f}" for i, j in G.edges()}
-    nx.draw_networkx_edge_labels(G, pos, edge_labels=edge_labels, font_size=8)
-    plt.title("Graph Representation of Kinectome")
-    result_folder = Path(result_base_path) / "graphs"
-
-    # Create the folder if it does not exist
-    result_folder.mkdir(parents=True, exist_ok=True)
-
-    # Define the save path for the figure
-    save_path = result_folder / f"graph_all_weights.png"
-
-    plt.savefig(save_path, dpi=300, bbox_inches='tight')  
-
-def draw_graph_with_selected_weights(G, selected_edges=None, result_base_path='results'):
-    """
-    Visualizes the graph with edge weights for specified edges only.
-    
-    Parameters:
-    G (networkx.Graph): The graph to visualize
-    selected_edges (list): List of tuples (node1, node2) for which to display weights.
-                          If None, displays all weights.
-    """
-    pos = nx.spring_layout(G)
-    plt.figure(figsize=(8, 6))
-    
-    # Draw all nodes and edges
-    nx.draw(G, pos, with_labels=True, node_color='lightblue', 
-            edge_color='gray', node_size=500, font_size=10)
-    
-    # If no edges are specified, show all weights
-    if selected_edges is None:
-        edge_labels = {(i, j): f"{G[i][j]['weight']:.2f}" for i, j in G.edges()}
-    else:
-        # Filter for only the specified edges, ensuring they exist in the graph
-        edge_labels = {}
-        for node1, node2 in selected_edges:
-            # Check if edge exists (in either direction for undirected graphs)
-            if G.has_edge(node1, node2):
-                edge_labels[(node1, node2)] = f"{G[node1][node2]['weight']:.2f}"
-            elif G.has_edge(node2, node1):  # For undirected graphs
-                edge_labels[(node2, node1)] = f"{G[node2][node1]['weight']:.2f}"
-    
-    nx.draw_networkx_edge_labels(G, pos, edge_labels=edge_labels, font_size=8)
-    plt.title("Graph Representation of Kinectome")
-
-    result_folder = Path(result_base_path) / "graphs"
-
-    # Create the folder if it does not exist
-    result_folder.mkdir(parents=True, exist_ok=True)
-
-    # Define the save path for the figure
-    save_path = result_folder / f"graph_weights.png"
-
-    plt.savefig(save_path, dpi=600)
-
-def visualise_kinectome(kinectome_data, figname, marker_list, sub_id, task_name, kinematics, result_base_path, what_to_plot):
-    """
-    Plots the average (or std) kinectomes in AP, ML, and V directions with marker names as labels.
-    input:
-    kinectome contains the avg adn std kinectome in AP, ML, and V directions nested as a dict
-    """
-    kinectome_matrices = [
-        kinectome_data['AP'][what_to_plot],
-        kinectome_data['ML'][what_to_plot],
-        kinectome_data['V'][what_to_plot]
-    ]
-    # Calculate global scales across all matrices and extend to theoretical bounds
-    all_values = np.concatenate([matrix.flatten() for matrix in kinectome_matrices])
-    data_vmin = all_values.min()
-    data_vmax = all_values.max()
-   
-    # Extend to theoretical bounds (e.g., -1 to 1 for correlations, 0 to 1 for other methods)
-    if data_vmin < 0:
-        global_vmin = -1  # For correlation methods that can go negative
-        global_vmax = 1
-    else:
-        global_vmin = 0   # For methods that are only positive
-        global_vmax = 1
-   
-    scales = [(global_vmin, global_vmax), (global_vmin, global_vmax), (global_vmin, global_vmax)]
-    
-    # Create figure with gridspec for better control
-    fig = plt.figure(figsize=(18, 6))
-    gs = gridspec.GridSpec(1, 4, width_ratios=[1, 1, 1, 0.05], wspace=0.3)
-    
-    # Create axes for the three heatmaps
-    axes = [fig.add_subplot(gs[0, i]) for i in range(3)]
-    
-    # Create the heatmaps — lower triangle only (matrix is symmetric)
-    titles = ['Anteroposterior direction', 'Mediolateral direction', 'Vertical direction']
-    for i, matrix in enumerate(kinectome_matrices):
-        ax = axes[i]
-
-        # Mask the upper triangle (keep diagonal and below)
-        mask = np.triu(np.ones_like(matrix, dtype=bool), k=1)
-
-        sns.heatmap(matrix, mask=mask, cmap="coolwarm", vmin=scales[i][0], vmax=scales[i][1],
-                    square=True, cbar=False, ax=ax,
-                    xticklabels=marker_list, yticklabels=marker_list)
-        ax.set_title(titles[i])
-    
-    # Add a single colorbar for all three plots
-    cbar_ax = fig.add_subplot(gs[0, 3])
-    sm = plt.cm.ScalarMappable(cmap="coolwarm", norm=plt.Normalize(vmin=global_vmin, vmax=global_vmax))
-    sm.set_array([])
-    cbar = fig.colorbar(sm, cax=cbar_ax)
-       
-    plt.suptitle(f"{kinematics.upper()} kinectomes of {sub_id} during {task_name}", fontsize='xx-large')
-    
-    result_folder = Path(result_base_path) / "kinectomes"
-    # Create the folder if it does not exist
-    result_folder.mkdir(parents=True, exist_ok=True)
-    # Define the save path for the figure
-    save_path = result_folder / f'{figname}'
-    plt.savefig(save_path, dpi=600, bbox_inches='tight')
-    plt.close()  # Close the figure to free memory
-
-def plot_difference_matrix(diff_mtrx_sorted, reordered_markers, task, kin, direction, group1_name, group2_name, result_base_path, figname):
-    """ plots the difference matrix sorted according to the highest differences"""
-    plt.figure(figsize=(10, 8))
-    vmax = np.percentile(np.abs(diff_mtrx_sorted), 98)  # symmetric range around 0
-    sns.heatmap(diff_mtrx_sorted,
-                xticklabels=reordered_markers,
-                yticklabels=reordered_markers,
-                cmap="coolwarm",
-                center=0,
-                square=True,
-                cbar_kws={"label": f"{group1_name} - {group2_name} (Correlation Difference)"},
-                vmin=-vmax, vmax=vmax)
-
-    plt.title(f'{task} | {kin} | {direction} ')
-    plt.xticks(rotation=90)
-    plt.yticks(rotation=0)
-    plt.tight_layout()
-
-    # Define the save path for the figure
-    result_folder = Path(result_base_path) / "difference_matrices"
-    result_folder.mkdir(parents=True, exist_ok=True)
-
-    save_path = result_folder / f'{figname}'
-    plt.savefig(save_path, dpi=600)
-
-def plot_cc(DATA_PATH,sub_id,task_name,tracksys,run,kinematics,MARKER_LIST,threshold_list=[0.2,0.4,0.6,0.8]):
-    from src.data_utils import data_loader
-    from src.graph_utils.graphs import build_graph, clustering_coef
-
-    fig, axs = plt.subplots(3,len(threshold_list), figsize=(15, 15))
-    # load the kinectomes
-    kinectomes = data_loader.load_kinectomes(DATA_PATH, sub_id, task_name,tracksys,run,kinematics)
-    print(f"{kinematics},{task_name}: \n\n Number of events is {len(kinectomes)}")
-
-    for i, limit in enumerate(threshold_list):
-        # direction dict, as order of build_graph
-        directions_dict = {"AP": [], "ML": [], "V":[]} 
-        for k in kinectomes:
-            graphs = build_graph(k,MARKER_LIST,limit)
-            for idx, direction in enumerate(["AP", "ML", "V"]):
-                G = graphs[idx]
-                # calculate the clustering coef 
-                cc_dict = clustering_coef(G)
-                directions_dict[direction].append(cc_dict)
-
-        for j,idx in enumerate(["AP", "ML", "V"]):
-            merged_ = data_loader.merge_dicts(directions_dict[idx])
-            axs[j,i].boxplot(merged_.values(), vert=False, showfliers=False)
-            axs[j,i].set_yticklabels(merged_.keys())
-            axs[j,i].set_xlabel("clustering coefficient")
-            axs[j,i].set_ylabel("Markers")
-            axs[j,i].set_title(f"{idx}_{limit}") 
-    for ax in axs.flat:
-        ax.label_outer()
-    save_path = f"{DATA_PATH}/plots"
-    # Ensure directory exists
-    if not os.path.exists(save_path):
-        os.makedirs(save_path)
-    fig.suptitle(f"{kinematics} {task_name} {sub_id} ") 
-
-    fig.savefig(f"{save_path}/{sub_id}_{kinematics}_{task_name}-cc.png")
-
-def event_plot_cc(DATA_PATH,sub_id,task_name,tracksys,run,kinematics,MARKER_LIST,threshold_list,direction, full, correlation_method):
-    from src.data_utils import data_loader
-    from src.graph_utils.graphs import build_graph, clustering_coef
-
-    if direction == 0:
-        idx = "AP"
-    elif direction == 1:
-        idx = "ML"
-    elif direction == 2:
-        idx = "V"
-    elif direction == 'full':
-        idx = 'full'
-    # load the kinectomes
-    kinectomes = data_loader.load_kinectomes(DATA_PATH, sub_id, task_name,tracksys,run,kinematics, full, correlation_method)
-    if not kinectomes:
-        print(f"Warning: No kinectome found for subject {sub_id}, task {task_name} during run-{run}. Skipping...")
-    else:
-        fig = plt.figure(figsize=(8, 8))
-        cmap = mpl.cm.get_cmap("Spectral")
-        events_iterator = tqdm(threshold_list, desc=f"---Subject: {kinematics}, Direction: {idx}, Task: {task_name}---")
-        ax = None
-        for n, limit in enumerate(events_iterator):
-            ax = plt.subplot(1,len(threshold_list),n+1, frameon=False, sharex=ax)
-            directions_dict = {idx: []}
-            for k in kinectomes:
-                graphs = build_graph(k,MARKER_LIST,limit)
-                G = graphs[direction] if isinstance(direction, int) else graphs[0] # full kinectome has only one element in graphs
-                # calculate the clustering coef 
-                cc_dict = clustering_coef(G)
-                directions_dict[idx].append(cc_dict)
-            
-            merged_ = data_loader.merge_dicts(directions_dict[idx])
-            for i, k in enumerate(merged_.keys()):
-                Y = np.array(merged_[k])
-                X = np.arange(len(Y))
-                ax.plot(X,Y+i,color="k",zorder=100-i)
-                # color = cmap(i / 22)
-                color=cmap(cc_dict[k]) # colour coding the plot based on connectivity
-                ax.fill_between(X,Y + i, i, color=color, zorder=100 - i)
-            
-            if n == 0:
-                ax.yaxis.set_tick_params(labelleft=True)
-                ax.set_yticks(np.arange(len(merged_.keys())) + 0.5)
-                ax.set_yticklabels([f"{k}" for k in merged_.keys()],verticalalignment="center")
-            else:
-                ax.yaxis.set_tick_params(labelleft=False)
-
-            ax.text(
-            0.0,
-            1.0,
-            f"Threshold {limit}",
-            ha="left",
-            va="top",
-            weight="bold",
-            transform=ax.transAxes,
-            )
-        plt.tight_layout()
-        save_path = f"{DATA_PATH}/plots"
-        # Ensure directory exists
-        if not os.path.exists(save_path):
-            os.makedirs(save_path)
-
-        fig.savefig(f"{save_path}/{sub_id}_run-{run}_{kinematics}_{idx}_{task_name}-curve_event.png")
-
-def event_plot_components(DATA_PATH,sub_id,task_name,tracksys,run,kinematics,MARKER_LIST,threshold_list=[0.2,0.4,0.6,0.8],direction=1):
-    from src.data_utils import data_loader
-    from src.graph_utils.graphs import build_graph, clustering_coef, cc_connected_components
-
-    if direction == 0:
-        idx = "AP"
-    elif direction == 1:
-        idx = "ML"
-    elif direction == 2:
-        idx = "V"
-    # load the kinectomes
-    kinectomes = data_loader.load_kinectomes(DATA_PATH, sub_id, task_name,tracksys,run,kinematics)
-    if not kinectomes:
-        print(f"Warning: No kinectome found for subject {sub_id}, task {task_name} during run-{run}. Skipping...")
-    else:
-        fig = plt.figure(figsize=(8, 8))
-        cmap = mpl.cm.get_cmap("Spectral")
-        events_iterator = tqdm(kinectomes, desc=f"---Subject: {kinematics}, Direction: {idx}, Task: {task_name}---")
-        ax = None
-        for n, k in enumerate(events_iterator):
-            ax = plt.subplot(1,len(kinectomes),n+1, frameon=False, sharex=ax)
-            directions_dict = {idx: []}
-            for j, limit in enumerate(threshold_list):
-                graphs = build_graph(k,MARKER_LIST,limit)
-                G = graphs[direction]
-                # calculate the clustering coef 
-                cc = cc_connected_components(G)
-                directions_dict[idx].append(len(cc))
-            
-            # merged_ = data_loader.merge_dicts(directions_dict[idx])
-            for i, k in enumerate(directions_dict.keys()):
-                Y = np.array(directions_dict[k])
-                X = np.array(threshold_list)
-                ax.plot(X,Y+i,color="k",zorder=100-i)
-                color = cmap(i / 22)
-                ax.fill_between(X,Y + i, i, color=color, zorder=100 - i)
-            
-            if n == 0:
-                ax.yaxis.set_tick_params(labelleft=True)
-                # ax.set_yticks(np.arange(len(kinectomes)))
-                ax.set_yticks(np.arange(10))
-                # ax.set_yticklabels([f"Event {n}" for n in range(1,len(kinectomes) + 1 )],verticalalignment="bottom")
-            else:
-                ax.yaxis.set_tick_params(labelleft=False)
-
-            ax.text(
-            0.0,
-            1.0,
-            f"Event {n}",
-            ha="left",
-            va="top",
-            weight="bold",
-            transform=ax.transAxes,
-            )
-        plt.tight_layout()
-        save_path = f"{DATA_PATH}/plots"
-        # Ensure directory exists
-        if not os.path.exists(save_path):
-            os.makedirs(save_path)
-
-        fig.savefig(f"{save_path}/{sub_id}_run{run}_{kinematics}_{idx}_{task_name}-connected-components.png")
-
-def plot_region_difference_matrix(region_diff_matrix, region_names, task, kin, direction, 
-                                 group1, group2, result_base_path, figname):
-    """
-    Plots the difference matrix between anatomical regions.
-    
-    Parameters:
-    -----------
-    region_diff_matrix : numpy.ndarray
-        Matrix of average differences between regions
-    region_names : list
-        List of region names
-    task : str
-        Name of the task (walking speed)
-    kin : str
-        Kinematic parameter
-    direction : str
-        Direction (AP, ML, V)
-    group1 : str
-        Name of first group (typically "Parkinson")
-    group2 : str
-        Name of second group (typically "Control")
-    result_base_path : str
-        Path to save the figure
-    figname : str
-        Filename for the figure
-    
-    Returns:
-    --------
-    None (creates and saves the plot)
-    """
-    fig, ax = plt.subplots(figsize=(8, 7))
-    
-    # Determine the maximum absolute value for symmetrical color scaling
-    max_abs_val = np.max(np.abs(region_diff_matrix))
-    vmin, vmax = -max_abs_val, max_abs_val
-    
-    # Create heatmap
-    cax = ax.matshow(region_diff_matrix, cmap='coolwarm', vmin=vmin, vmax=vmax)
-    
-    # Add colorbar
-    cbar = fig.colorbar(cax, label=f'{group1} - {group2} (Correlation Difference)')
-    
-    # Set ticks and labels
-    ax.set_xticks(np.arange(len(region_names)))
-    ax.set_yticks(np.arange(len(region_names)))
-    ax.set_xticklabels(region_names, rotation=45, ha='left')
-    ax.set_yticklabels(region_names)
-    
-    # Add value annotations
-    for i in range(len(region_names)):
-        for j in range(len(region_names)):
-            value = region_diff_matrix[i, j]
-            text_color = 'white' if abs(value) > max_abs_val/2 else 'black'
-            ax.text(j, i, f'{value:.3f}', ha='center', va='center', color=text_color)
-    
-    # Add grid lines
-    ax.set_xticks(np.arange(-.5, len(region_names), 1), minor=True)
-    ax.set_yticks(np.arange(-.5, len(region_names), 1), minor=True)
-    ax.grid(which='minor', color='gray', linestyle='-', linewidth=0.5)
-    
-    # Set title
-    ax.set_title(f'Regional Correlation Differences\n{task} - {kin} - {direction}')
-    
-    # Set margins and layout
-    plt.tight_layout()
-    
-    # Save figure
-    plt.savefig(os.path.join(result_base_path, figname), dpi=300, bbox_inches='tight')
-    plt.close()
-
-def plot_difference_distributions(avg_matrices, tasks, kinematics, directions):
-    """
-    Creates histograms showing the distribution of correlation differences
-    for each condition (speed/direction).
-    
-    Parameters:
-    -----------
-    avg_matrices : dict
-        Dictionary containing the averaged correlation matrices for each group
-    tasks : list
-        List of tasks (walking speeds)
-    kinematics : list
-        List of kinematic variables
-    directions : list
-        List of directions (AP, ML, V)
-        
-    Returns:
-    --------
-    None (creates and saves plots)
-    """
-    groups = list(avg_matrices.keys())
-    
-    # Create a figure with subplots arranged by tasks and directions
-    fig, axes = plt.subplots(len(tasks), len(directions), figsize=(15, 10))
-    if len(tasks) == 1 and len(directions) == 1:
-        axes = np.array([[axes]])
-    elif len(tasks) == 1:
-        axes = np.array([axes])
-    elif len(directions) == 1:
-        axes = axes.reshape(-1, 1)
-    
-    for i, task in enumerate(tasks):
-        for j, direction in enumerate(directions):
-            diff_values = []
-            for kin in kinematics:
-                # Get matrices
-                mat_group1 = avg_matrices[groups[0]][task][kin][direction]
-                mat_group2 = avg_matrices[groups[1]][task][kin][direction]
-                
-                # Calculate differences
-                diff_mat = mat_group1 - mat_group2
-                
-                # Extract the upper triangular part (excluding diagonal)
-                mask = np.triu_indices_from(diff_mat, k=1)
-                diff_values.extend(diff_mat[mask])
-            
-            # Plot histogram
-            axes[i, j].hist(diff_values, bins=20, alpha=0.75)
-            axes[i, j].set_title(f"{task} - {direction}")
-            axes[i, j].set_xlabel("Correlation Difference (PD - Control)")
-            axes[i, j].set_ylabel("Frequency")
-            
-            # Add vertical line at zero
-            axes[i, j].axvline(x=0, color='r', linestyle='--')
-            
-            # Add mean value
-            mean_diff = np.mean(diff_values)
-            axes[i, j].axvline(x=mean_diff, color='g', linestyle='-')
-            axes[i, j].text(0.05, 0.95, f"Mean: {mean_diff:.3f}", 
-                           transform=axes[i, j].transAxes, 
-                           verticalalignment='top')
-    
-    plt.tight_layout()
-    return fig
 
 #used in centrality analysis
 def plot_community_nodal_strength(df, consensus_communities, results, save_dir="./plots",
-                                  conditions=None, correction_method="fdr_bh", y_limits=(0, 35)):
+                                  conditions=None, correction_method="fdr_bh", y_limits=None):
     """
     Create plots showing nodal strength by community, with separate subplots for each segment
     within the community, showing all speeds and groups, including statistical significance.
@@ -758,7 +212,8 @@ def plot_community_nodal_strength(df, consensus_communities, results, save_dir="
         ``CENTRALITY_CORRECTION_METHODS``).
     y_limits : tuple(float, float) or None
         Fixed y-axis range of all subplots (``CENTRALITY_PLOT_YLIM``); None
-        sets one range from the data (with room for the significance marks).
+        (default) sets one range from the data (with room for the
+        significance marks).
     """
     import matplotlib.pyplot as plt
     import seaborn as sns
@@ -826,7 +281,7 @@ def plot_community_nodal_strength(df, consensus_communities, results, save_dir="
     _disease_tones = ['#FF6B6B', '#FF8E53', '#FFE66D', '#C0392B', '#F5B041']
     _control_tones = ['#4ECDC4', '#96CEB4', '#45B7D1', '#1F618D', '#76D7C4']
     speed_colors = {
-        group: {cond: (_control_tones if group == 'Control' else _disease_tones)[i % len(_disease_tones)]
+        group: {cond: (_control_tones if group == CONTROL_GROUP else _disease_tones)[i % len(_disease_tones)]
                 for i, cond in enumerate(_all_speeds)}
         for group in df['group'].unique()
     }
@@ -880,9 +335,6 @@ def plot_community_nodal_strength(df, consensus_communities, results, save_dir="
             else:
                 axes = axes.flatten()
             
-            # fig.suptitle(f'Community {community_idx + 1} - {direction} Direction Nodal Strength', 
-            #             fontsize=16, fontweight='bold')
-            
             for seg_idx, segment in enumerate(community_segments):
                 ax = axes[seg_idx] if n_segments > 1 else axes[0]
                 
@@ -896,6 +348,7 @@ def plot_community_nodal_strength(df, consensus_communities, results, save_dir="
                 
                 # Prepare data for this segment
                 plot_data = []
+                box_positions = []
                 
                 for group in groups:
                     group_df = df[df['group'] == group]
@@ -918,15 +371,15 @@ def plot_community_nodal_strength(df, consensus_communities, results, save_dir="
                     plot_df = pd.DataFrame(plot_data)
                     
                     # Create box plot
-                    box_positions = []
                     box_data = []
                     box_colors = []
-                    labels = []
+                    box_speeds = []
                     
                     # Create positions with spacing between groups
                     pos = 0
                     group_start_positions = {}
                     group_box_index_map = {g: [] for g in groups}  # actual box indices per group
+                    box_index = {}  # (group, speed) -> box index (only boxes actually drawn)
                     
                     for group in groups:
                         group_start_positions[group] = pos
@@ -938,10 +391,11 @@ def plot_community_nodal_strength(df, consensus_communities, results, save_dir="
                             
                             if len(group_speed_data) > 0:
                                 group_box_index_map[group].append(len(box_positions))
+                                box_index[(group, speed)] = len(box_positions)
+                                box_speeds.append(speed)
                                 box_data.append(group_speed_data)
                                 box_positions.append(pos)
                                 box_colors.append(speed_colors.get(group, {}).get(speed, 'gray'))
-                                labels.append("")  # Empty labels for x-axis
                             pos += 1.2
                         
                         # Add space between groups
@@ -950,14 +404,14 @@ def plot_community_nodal_strength(df, consensus_communities, results, save_dir="
                     if box_data:
                         # Create the box plot
                         bp = ax.boxplot(box_data, positions=box_positions, patch_artist=True,
-                                       labels=labels, widths=0.9)        
+                                       widths=0.9)        
 
                         # Color the boxes and add speed labels
                         for i, (patch, color) in enumerate(zip(bp['boxes'], box_colors)):
                             patch.set_facecolor(color)
                             patch.set_alpha(0.8)
                             # Add speed label in the center of the box (vertically)
-                            speed_for_this_box = speeds[i % len(speeds)]
+                            speed_for_this_box = box_speeds[i]
                             # Get the box's vertical center by averaging the 25th and 75th percentiles
                             box_path = patch.get_path()
                             box_vertices = box_path.vertices
@@ -986,21 +440,14 @@ def plot_community_nodal_strength(df, consensus_communities, results, save_dir="
                                     symbol = get_significance_symbol(p_val)
                                     
                                     if symbol:
-                                        # Find positions for this speed in both groups
-                                        speed_positions = []
-                                        speed_idx = speeds.index(speed)
-                                        
-                                        for group_idx, group in enumerate(groups):
-                                            # Calculate position: group start + speed index
-                                            pos_in_boxes = group_idx * len(speeds) + speed_idx
-                                            if pos_in_boxes < len(box_positions):
-                                                speed_positions.append(box_positions[pos_in_boxes])
-                                        
+                                        # Boxes of this speed in the groups (only boxes actually drawn)
+                                        speed_boxes = [box_index[(g, speed)] for g in groups
+                                                       if (g, speed) in box_index]
+                                        speed_positions = [box_positions[b] for b in speed_boxes]
+
                                         if len(speed_positions) >= 2:
                                             # Get the max value for this speed across groups for positioning
-                                            speed_data_max = max([max(box_data[group_idx * len(speeds) + speed_idx]) 
-                                                                for group_idx in range(len(groups)) 
-                                                                if group_idx * len(speeds) + speed_idx < len(box_data)])
+                                            speed_data_max = max(max(box_data[b]) for b in speed_boxes)
                                             sig_y_start = speed_data_max + 1.5
                                             current_sig_height = add_significance_line(
                                                 ax, speed_positions[0], speed_positions[1], 
@@ -1011,7 +458,7 @@ def plot_community_nodal_strength(df, consensus_communities, results, save_dir="
                         if (community_idx in results.get('within_groups_by_community', {})):
                             within_community = results['within_groups_by_community'][community_idx]
                             
-                            for group_idx, group in enumerate(groups):
+                            for group in groups:
                                 if (group in within_community and
                                     segment in within_community[group] and
                                     direction in within_community[group][segment]):
@@ -1024,16 +471,14 @@ def plot_community_nodal_strength(df, consensus_communities, results, save_dir="
                                         group_positions_for_sig = []
                                         speed_to_position = {}
                                         
-                                        for speed_idx, speed in enumerate(speeds):
-                                            box_idx = group_idx * len(speeds) + speed_idx
-                                            if box_idx < len(box_positions):
-                                                pos = box_positions[box_idx]
+                                        for speed in speeds:
+                                            if (group, speed) in box_index:
+                                                pos = box_positions[box_index[(group, speed)]]
                                                 group_positions_for_sig.append(pos)
                                                 speed_to_position[speed] = pos
-                                        
+
                                         # Get minimum data value for this group
-                                        group_box_indices = [group_idx * len(speeds) + i for i in range(len(speeds)) 
-                                                           if group_idx * len(speeds) + i < len(box_data)]
+                                        group_box_indices = group_box_index_map.get(group, [])
                                         if group_box_indices:
                                             min_group_data = min([min(box_data[i]) for i in group_box_indices])
                                             # Start below the minimum data
@@ -1056,11 +501,6 @@ def plot_community_nodal_strength(df, consensus_communities, results, save_dir="
                                                         if speed1 in speed_to_position and speed2 in speed_to_position:
                                                             pos1 = speed_to_position[speed1]
                                                             pos2 = speed_to_position[speed2]
-                                                            
-                                                            # Get the data values for positioning
-                                                            box_idx1 = group_idx * len(speeds) + speeds.index(speed1)
-                                                            box_idx2 = group_idx * len(speeds) + speeds.index(speed2)
-                                                            data_min = min(min(box_data[box_idx1]), min(box_data[box_idx2]))
                                                             
                                                             # Draw bracket going upward
                                                             line_y = current_within_height
@@ -1129,17 +569,22 @@ def plot_community_nodal_strength(df, consensus_communities, results, save_dir="
             print(f"Saved plot: {filepath}")
 
 def plot_permutation_histogram(rhos, true_rho, perm_p, results_path, task, kinematic, direction, matrix_type, correlation_method):
-    f,ax = plt.subplots()
-    plt.hist(rhos,bins=20)
-    ax.axvline(true_rho,  color = 'r', linestyle='--')
-    ax.set(title=f"Permuted matrix difference p: {perm_p:.3f}", ylabel="counts", xlabel="rho")
+    """Histogram of the permutation null distribution of Spearman's rho
+    between two group matrices, with the observed rho as a dashed line."""
+    fig, ax = plt.subplots()
+    ax.hist(rhos, bins=20)
+    ax.axvline(true_rho, color='r', linestyle='--', label=f"observed rho = {true_rho:.3f}")
+    ax.set(title=f"Permutation null distribution of Spearman's rho (p = {perm_p:.3f})",
+           ylabel="count", xlabel="Spearman's rho (permuted marker labels)")
+    ax.legend(fontsize=8)
 
     if matrix_type.startswith('allegiance'):
         save_dir = Path(results_path) / "modularity" / "allegiance_matrices"
     else:
         save_dir = Path(results_path) / "kinectome_characteristics"
     save_dir.mkdir(parents=True, exist_ok=True)
-    plt.savefig(save_dir / f'permutation_{task}_{kinematic}_{direction}_{matrix_type}_{correlation_method}.png', dpi=600)
+    fig.savefig(save_dir / f'permutation_{task}_{kinematic}_{direction}_{matrix_type}_{correlation_method}.png', dpi=600)
+    plt.close(fig)
 
 def create_sample_size_plots(sample_size_results, observed_rhos, task_names, kinematics_list,
                              matrix_type, subset_fractions, group1, group2,
@@ -1151,7 +596,8 @@ def create_sample_size_plots(sample_size_results, observed_rhos, task_names, kin
 
     1. mean ± SD of the subsample rhos vs. sample size, with the full-sample rho;
     2. coefficient of variation of the subsample rhos vs. sample size;
-    3. distributions of the subsample rhos at 10%, 50% and 90%.
+    3. distributions of the subsample rhos at the smallest, middle and
+       largest fraction of ``subset_fractions``.
 
     Parameters
     ----------
@@ -1166,7 +612,8 @@ def create_sample_size_plots(sample_size_results, observed_rhos, task_names, kin
     subset_fractions : list[float]
         Subset fractions analysed.
     group1, group2 : str
-        Group names.
+        Names of the two groups whose kinectomes are correlated (shown in
+        the figure titles).
     result_base_path : str or Path
         Results folder.
     """
@@ -1191,7 +638,7 @@ def create_sample_size_plots(sample_size_results, observed_rhos, task_names, kin
         # Plot 1: Mean and variability vs sample size (n_task x n_dir subplots)
         fig1, axes1 = plt.subplots(len(task_names), n_dir,
                                    figsize=(6 * n_dir, 4 * len(task_names)), squeeze=False)
-        fig1.suptitle(f'Correlation Stability vs Sample Size - {kinematic} ({matrix_type})', fontsize=16)
+        fig1.suptitle(f'Correlation Stability vs Sample Size ({group1} vs {group2}) - {kinematic} ({matrix_type})', fontsize=16)
 
         for i, task in enumerate(task_names):
             for j, direction in enumerate(directions):
@@ -1230,7 +677,10 @@ def create_sample_size_plots(sample_size_results, observed_rhos, task_names, kin
                     ax.set_xlabel('Sample Size (%)', fontsize=10)
                     ax.set_ylabel('Correlation (ρ)', fontsize=10)
                     ax.grid(True, alpha=0.3)
-                    ax.set_ylim(0, 1.0)
+                    # rho can be negative: extend the range below 0 when needed
+                    lo = np.nanmin(np.r_[means[valid_idx] - stds[valid_idx],
+                                         [observed_rho if observed_rho is not None else 0.0]])
+                    ax.set_ylim(min(0.0, lo - 0.05), 1.0)
                 else:
                     ax.text(0.5, 0.5, 'No data', ha='center', va='center', transform=ax.transAxes)
 
@@ -1243,7 +693,7 @@ def create_sample_size_plots(sample_size_results, observed_rhos, task_names, kin
 
         # Plot 2: Coefficient of variation (CV) vs sample size
         fig2, axes2 = plt.subplots(len(task_names), n_dir, figsize=(6 * n_dir, 4 * len(task_names)), squeeze=False)
-        fig2.suptitle(f'Coefficient of Variation vs Sample Size - {kinematic} ({matrix_type})', fontsize=16)
+        fig2.suptitle(f'Coefficient of Variation vs Sample Size ({group1} vs {group2}) - {kinematic} ({matrix_type})', fontsize=16)
 
         for i, task in enumerate(task_names):
             for j, direction in enumerate(directions):
@@ -1286,10 +736,11 @@ def create_sample_size_plots(sample_size_results, observed_rhos, task_names, kin
         plt.savefig(filepath2, dpi=600, bbox_inches='tight')
         plt.close(fig2)
 
-        # Plot 3: Distributions at key sample sizes (10%, 50%, 90%)
-        key_fractions = [0.1, 0.5, 0.9]
+        # Plot 3: Distributions at key sample sizes (smallest, middle, largest fraction)
+        _fracs = sorted(subset_fractions)
+        key_fractions = list(dict.fromkeys([_fracs[0], _fracs[len(_fracs) // 2], _fracs[-1]]))
         fig3, axes3 = plt.subplots(len(task_names), n_dir, figsize=(6 * n_dir, 4 * len(task_names)), squeeze=False)
-        fig3.suptitle(f'Subsample Distributions at Key Sample Sizes - {kinematic} ({matrix_type})', fontsize=16)
+        fig3.suptitle(f'Subsample Distributions at Key Sample Sizes ({group1} vs {group2}) - {kinematic} ({matrix_type})', fontsize=16)
 
         colors = ['lightcoral', 'skyblue', 'lightgreen']
         alphas = [0.6, 0.7, 0.8]
@@ -1405,8 +856,8 @@ def plot_community_nodal_strength_single_task(df, consensus_communities, task_pr
             return '*'
         return ''
 
-    # Per-group colours (fall back to gray)
-    group_colors = {'Parkinson': '#FF6B6B', 'Control': '#4ECDC4'}
+    # Per-group colours: control group blue-green, clinical group red
+    group_colors = {g: ('#4ECDC4' if g == CONTROL_GROUP else '#FF6B6B') for g in groups}
 
     def _base_of(seg):
         """Strip a trailing direction axis suffix (_AP/_ML/_V) from a segment
@@ -1563,15 +1014,16 @@ def plot_community_nodal_strength_single_task(df, consensus_communities, task_pr
             plt.savefig(filepath, dpi=300, bbox_inches='tight')
             plt.close(fig)
             print(f"Saved plot: {filepath}")
+
+    if stats_rows:
+        pd.DataFrame(stats_rows).to_csv(os.path.join(save_dir, f"centrality_statistics_{task_prefix}.csv"), index=False)
+
+
 # ===========================================================================
 # Full-kinectome visualisations (single subject, single gait cycle).
 # Valid ONLY for full kinectomes (full=True): a square matrix whose axes are
 # the markers expanded across AP/ML/V via expand_marker_list.
 # ===========================================================================
-
-    if stats_rows:
-        pd.DataFrame(stats_rows).to_csv(os.path.join(save_dir, f"centrality_statistics_{task_prefix}.csv"), index=False)
-
 
 def _full_labels_and_bases(marker_list, n_nodes, exclude_markers=None):
     """Return (labels, bases, keep_idx) for a full kinectome.

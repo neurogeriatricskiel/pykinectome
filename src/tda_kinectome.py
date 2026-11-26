@@ -39,10 +39,12 @@ curves, persistence diagram and barcode.
 Cross-cycle (``'cycle'`` level only, ``tda/cross_cycle/``): per participant,
 the Betti number of every gait cycle at ``TDA_CROSS_CYCLE_THRESHOLD`` and the
 bottleneck distance between consecutive cycles (topological stride-to-stride
-variability); its mean per participant enters the group comparison.
+variability); its mean per participant is compared between the groups (also
+when ``TDA_LEVELS = ['cycle']``).
 
-Group comparison (``'subject'`` level, ``tda/group_comparison/``), separately
-per task / kinematic signal / direction:
+Group comparison (``tda/group_comparison/``), separately per task / kinematic
+signal / direction; everything except the cross-cycle test needs the
+``'subject'`` level:
 
 - scalar features per homology dimension (number of features, total / max /
   mean persistence, persistence entropy), outliers removed within each group
@@ -50,15 +52,25 @@ per task / kinematic signal / direction:
   not for persistence-image pixels): Shapiro-Wilk per group; both normal
   -> Welch's t-test with Cohen's d, otherwise Mann-Whitney U with
   rank-biserial correlation (effects: positive = clinical group larger);
-  Benjamini-Hochberg FDR across the features of a stratum;
+  Benjamini-Hochberg FDR across the features of a stratum. A feature with
+  the same value in every participant (zero variance, e.g. ``H0_max_pers``,
+  which is always the infinity sentinel) is not tested, is reported as
+  ``not_tested_constant`` and is left out of the FDR family. The same rule
+  applies to every other test of this module (e.g. Betti numbers at the
+  thresholds where all participants have the same count);
 - group-mean Betti curves with a pointwise test (FDR across thresholds);
 - persistence images (``TDA_PI_BINS``): pixel-wise group difference (FDR
   across pixels) and a cross-validated logistic-regression classifier
-  (``TDA_CV_FOLDS``) with a label-permutation p-value
-  (``TDA_N_PERMUTATIONS``);
+  (``TDA_CV_FOLDS``, ``TDA_LOGREG_C``) with a label-permutation p-value
+  (``TDA_N_PERMUTATIONS``). The image grid of the classifier is fitted on
+  the training participants of each fold only;
 - persistence landscapes (``TDA_LANDSCAPE_LAYERS``, ``TDA_LANDSCAPE_BINS``):
   group-mean landscapes and a permutation test on the L2 distance between
   them (``TDA_N_PERMUTATIONS``).
+
+The grids of the pixel-wise test and the landscapes are fitted on all
+participants of a stratum: they use no group labels and are the same for
+every permutation, so the tests stay exact.
 
 Betti curves and landscapes share one x-axis (correlation threshold |r|, from
 strong to weak) and are also saved side by side per task and homology
@@ -71,22 +83,27 @@ Cycle-level graphs are never pooled across participants.
 
 tda_fingerprint_main
 --------------------
-Per task in ``TASK_NAMES`` (``tda/fingerprint/``), on raw and/or
-magnitude-normalised kinectomes (``TDA_FP_NORMALIZE_MODES``), with
-persistence-image features (``TDA_FP_PI_BINS``, plus scalar summaries if
-``TDA_FP_USE_SCALARS``):
+Per task in ``TASK_NAMES`` (``tda/fingerprint/``), on raw and/or normalised
+kinectomes (``TDA_FP_NORMALIZE_MODES``; normalised = every off-diagonal value
+divided by the largest off-diagonal |r| of that matrix, see
+``_normalise_matrix``), with persistence-image features (``TDA_FP_PI_BINS``,
+plus scalar summaries if ``TDA_FP_USE_SCALARS``):
 
 Directional kinectomes: every direction (AP, ML, V) is analysed separately.
 
 (A) group discriminability: leave-one-out logistic regression
-    (``TDA_FP_LOGREG_C``), reported per class next to the majority-class
-    baseline;
+    (``TDA_FP_LOGREG_C``; persistence-image grid and standardisation fitted
+    on the training participants of each split), reported per class next to
+    the majority-class baseline, with a label-permutation p-value of the
+    balanced accuracy (``TDA_FP_N_PERMUTATIONS``);
 (B) individual identifiability (``TDA_FP_IDENTIFY``): each participant's gait
     cycles are split in half; a participant counts as identified if their
     first half is closest (correlation distance of standardised features) to
     their own second half.
 
-Random parts are seeded with ``TDA_RANDOM_SEED``.
+Random parts are seeded with ``TDA_RANDOM_SEED``. The label permutations of
+both classifiers run on ``N_JOBS`` worker processes (results do not depend on
+``N_JOBS``).
 """
 
 from __future__ import annotations
@@ -102,7 +119,8 @@ import matplotlib.pyplot as plt
 from tqdm import tqdm
 
 from src.data_utils.data_loader import load_kinectomes, exclude_markers_from_kinectome
-from src.data_utils.groups import get_matched_groups_for_task
+from src.data_utils.groups import (CONTROL_GROUP, clinical_group_name,
+                                   get_matched_groups_for_task, run_for_subject)
 from src.data_utils.statistics import iqr_keep_mask
 
 
@@ -338,6 +356,11 @@ def _gather_matrices(diagnosis, kinematics_list, task_names, tracking_systems,
                      levels):
     """Collect the 2D distance matrices to analyse.
 
+    Every participant is loaded once per task, in the medication condition
+    ``runs[0]`` (``run_for_subject``: ``'on'`` for ``pd_on``, no condition
+    for controls). Markers in ``EXCLUDE_MARKERS_BY_TASK`` are removed from
+    every kinectome.
+
     Returns
     -------
     list[dict]
@@ -351,14 +374,16 @@ def _gather_matrices(diagnosis, kinematics_list, task_names, tracking_systems,
     task_disease_ids, task_control_ids = get_matched_groups_for_task(diagnosis, task_names)
     all_disease = sorted(set(s for ids in task_disease_ids.values() for s in ids))
     all_control = sorted(set(s for ids in task_control_ids.values() for s in ids))
-    pk_name = f"{diagnosis[0][10:].capitalize()}"
-    ctrl_name = "Control"
+    pk_name = clinical_group_name(diagnosis)
+    ctrl_name = CONTROL_GROUP
+    run = runs[0] if isinstance(runs, (list, tuple)) else runs
 
     items = []
 
     for kinematics in kinematics_list:
         for sub_id in all_disease + all_control:
             group = pk_name if sub_id in all_disease else ctrl_name
+            sub_run = run_for_subject(sub_id, run, all_disease, pd_on)
             for tracksys in tracking_systems:
                 for task_name in task_names:
                     # per-task matched membership
@@ -366,61 +391,48 @@ def _gather_matrices(diagnosis, kinematics_list, task_names, tracking_systems,
                         continue
                     if sub_id in all_control and sub_id not in task_control_ids.get(task_name, []):
                         continue
-                    for run in runs:
-                        if sub_id in pd_on:
-                            run = 'on'
-                        elif sub_id not in all_disease:
-                            run = None
 
-                        kinectomes = load_kinectomes(
-                            KINECTOME_SAVE_PATH, sub_id, task_name, tracksys, run,
-                            kinematics, full, correlation_method
-                        )
-                        if not kinectomes:
-                            continue
+                    kinectomes = load_kinectomes(
+                        KINECTOME_SAVE_PATH, sub_id, task_name, tracksys, sub_run,
+                        kinematics, full, correlation_method
+                    )
+                    if not kinectomes:
+                        continue
 
-                        # marker exclusion (full-aware)
-                        exclude = EXCLUDE_MARKERS_BY_TASK.get(task_name, [])
-                        if exclude:
-                            if full:
-                                labels = [f"{m}_{d}" for m in marker_list_affect for d in _DIRS3]
-                                excl = [f"{m}_{d}" for m in exclude for d in _DIRS3]
-                            else:
-                                labels = list(marker_list_affect)
-                                excl = list(exclude)
-                            reduced = []
-                            for k in kinectomes:
-                                kr, labels = exclude_markers_from_kinectome(k, labels, excl)
-                                reduced.append(kr)
-                            kinectomes = reduced
+                    # Marker exclusion (full and directional kinectomes). Every
+                    # kinectome is reduced with the ORIGINAL marker list.
+                    exclude = EXCLUDE_MARKERS_BY_TASK.get(task_name, [])
+                    if exclude:
+                        kinectomes = [exclude_markers_from_kinectome(k, marker_list_affect, exclude)[0]
+                                      for k in kinectomes]
 
-                        # ---- level: subject (mean over cycles) ----
-                        if 'subject' in levels:
-                            mean_k = np.nanmean(np.stack(kinectomes, axis=0), axis=0)
-                            for dlabel, dmat in _matrix_directions(mean_k, full):
+                    # ---- level: subject (mean over cycles) ----
+                    if 'subject' in levels:
+                        mean_k = np.nanmean(np.stack(kinectomes, axis=0), axis=0)
+                        for dlabel, dmat in _matrix_directions(mean_k, full):
+                            items.append({
+                                'matrix': weights_to_distance(dmat),
+                                'level': 'subject', 'group': group,
+                                'sub_id': sub_id, 'task': task_name,
+                                'kinematic': kinematics, 'cycle': None,
+                                'direction': dlabel,
+                                'stem': f"{sub_id}_{task_name}_{kinematics}_{dlabel}_mean",
+                                'subdir': Path('subject') / group / dlabel,
+                            })
+
+                    # ---- level: cycle (each cycle separately) ----
+                    if 'cycle' in levels:
+                        for ci, cyc in enumerate(kinectomes):
+                            for dlabel, dmat in _matrix_directions(cyc, full):
                                 items.append({
                                     'matrix': weights_to_distance(dmat),
-                                    'level': 'subject', 'group': group,
+                                    'level': 'cycle', 'group': group,
                                     'sub_id': sub_id, 'task': task_name,
-                                    'kinematic': kinematics, 'cycle': None,
+                                    'kinematic': kinematics, 'cycle': ci,
                                     'direction': dlabel,
-                                    'stem': f"{sub_id}_{task_name}_{kinematics}_{dlabel}_mean",
-                                    'subdir': Path('subject') / group / dlabel,
+                                    'stem': f"{sub_id}_{task_name}_{kinematics}_{dlabel}_cycle{ci:03d}",
+                                    'subdir': Path('cycle') / group / dlabel / f"sub-{sub_id}",
                                 })
-
-                        # ---- level: cycle (each cycle separately) ----
-                        if 'cycle' in levels:
-                            for ci, cyc in enumerate(kinectomes):
-                                for dlabel, dmat in _matrix_directions(cyc, full):
-                                    items.append({
-                                        'matrix': weights_to_distance(dmat),
-                                        'level': 'cycle', 'group': group,
-                                        'sub_id': sub_id, 'task': task_name,
-                                        'kinematic': kinematics, 'cycle': ci,
-                                        'direction': dlabel,
-                                        'stem': f"{sub_id}_{task_name}_{kinematics}_{dlabel}_cycle{ci:03d}",
-                                        'subdir': Path('cycle') / group / dlabel / f"sub-{sub_id}",
-                                    })
 
     return items
 
@@ -470,16 +482,59 @@ def _stack_diagrams(diagram_list, homology_dimensions):
 # Persistence images: vectorise diagrams, pixel-wise test + classifier
 # --------------------------------------------------------------------------- #
 
-def persistence_images(diagram_list, homology_dimensions, n_bins):
+def persistence_images(diagram_list, homology_dimensions, n_bins,
+                       return_samplings=False):
     """Vectorise a list of diagrams into persistence images.
-    Returns (images, flat) where images is
-    (n_samples, n_dims, n_bins, n_bins) and flat is (n_samples, n_features)."""
+
+    The image grid is fitted on all diagrams of the list.
+
+    Returns
+    -------
+    images : np.ndarray
+        (n_samples, n_dims, n_bins, n_bins), giotto-tda layout: rows run
+        from the HIGHEST to the lowest persistence, columns from the lowest
+        to the highest birth.
+    flat : np.ndarray
+        (n_samples, n_dims * n_bins * n_bins).
+    samplings : dict, only if ``return_samplings``
+        ``{dim: (2, n_bins) array}``: birth values (row 0) and persistence
+        values (row 1, ascending) of the grid.
+    """
     from gtda.diagrams import PersistenceImage
     X = _stack_diagrams(diagram_list, homology_dimensions)
     pi = PersistenceImage(n_bins=n_bins)
     images = pi.fit_transform(X)
     flat = images.reshape(images.shape[0], -1)
+    if return_samplings:
+        return images, flat, dict(pi.samplings_)
     return images, flat
+
+
+class _FoldPersistenceImages:
+    """Persistence-image features with the grid fitted on a subset only.
+
+    ``features(fit_idx)`` fits giotto's ``PersistenceImage`` grid on the
+    diagrams ``fit_idx`` (e.g. the training participants of a CV fold) and
+    returns the flattened images of ALL diagrams on that grid. The grid only
+    depends on the birth/persistence ranges of the fitted diagrams, so the
+    transformed images are cached per grid (results are identical to
+    re-transforming in every fold).
+    """
+
+    def __init__(self, diagram_list, homology_dimensions, n_bins):
+        self.X = _stack_diagrams(diagram_list, homology_dimensions)
+        self.n_bins = n_bins
+        self._cache = {}
+
+    def features(self, fit_idx):
+        from gtda.diagrams import PersistenceImage
+        pi = PersistenceImage(n_bins=self.n_bins).fit(self.X[np.asarray(fit_idx)])
+        key = tuple((dim, np.asarray(pi.samplings_[dim]).tobytes())
+                    for dim in pi.homology_dimensions_)
+        if key not in self._cache:
+            images = pi.transform(self.X)
+            self._cache[key] = images.reshape(images.shape[0], -1)
+        return self._cache[key]
 
 
 def pi_pixelwise_difference(img_disease, img_control):
@@ -523,26 +578,51 @@ def pi_pixelwise_difference(img_disease, img_control):
     return out
 
 
-def plot_pi_difference(pixel_result, homology_dimensions, out_path, title):
-    """Heatmap of the PD-vs-control persistence-image difference per dimension,
-    with FDR-significant pixels outlined."""
+def plot_pi_difference(pixel_result, homology_dimensions, out_path, title,
+                       samplings=None):
+    """Heatmap of the clinical-vs-control persistence-image difference per
+    dimension, with FDR-significant pixels outlined.
+
+    giotto-tda stores the images with the highest persistence in row 0; the
+    rows are flipped here so that persistence increases upwards (birth on
+    the x-axis, persistence on the y-axis). With ``samplings`` (from
+    ``persistence_images(..., return_samplings=True)``) the axes show the
+    birth and persistence values of the grid, otherwise bin indices.
+    """
     n_dims = len(homology_dimensions)
     fig, axes = plt.subplots(1, n_dims, figsize=(4.6 * n_dims, 4.2),
                              squeeze=False)
     axes = axes.ravel()
     for ax, di, k in zip(axes, range(n_dims), homology_dimensions):
-        eff = pixel_result[di]["effect"]
+        # Row 0 = lowest persistence after the flip (drawn at the bottom).
+        eff = pixel_result[di]["effect"][::-1]
+        sig = pixel_result[di]["sig"][::-1]
+        n_rows, n_cols = eff.shape
+        grid = samplings.get(k) if samplings is not None else None
+        if grid is not None:
+            births, pers = np.asarray(grid[0], float), np.asarray(grid[1], float)
+            # giotto puts a point in pixel j if grid[j] <= value < grid[j + 1]
+            db = (births[-1] - births[0]) / max(n_cols - 1, 1) or 1.0
+            dp = (pers[-1] - pers[0]) / max(n_rows - 1, 1) or 1.0
+            extent = (births[0], births[-1] + db, pers[0], pers[-1] + dp)
+            to_x = lambda c: births[0] + (c + 0.5) * db
+            to_y = lambda r: pers[0] + (r + 0.5) * dp
+            xlabel = "Birth ($d = 1 - |r|$)"
+            ylabel = "Persistence (death $-$ birth)"
+        else:
+            extent = (-0.5, n_cols - 0.5, -0.5, n_rows - 0.5)
+            to_x = to_y = lambda i: i
+            xlabel, ylabel = "birth bin", "persistence bin"
         vlim = np.nanmax(np.abs(eff)) or 1.0
         im = ax.imshow(eff, origin="lower", cmap="RdBu_r", vmin=-vlim, vmax=vlim,
-                       aspect="auto")
+                       aspect="auto", extent=extent)
         # Outline significant pixels.
-        sig = pixel_result[di]["sig"]
         ys, xs = np.where(sig)
-        ax.scatter(xs, ys, marker="s", facecolors="none", edgecolors="black",
-                   s=40, linewidths=1.0, label="q<0.05")
-        ax.set_title(f"H{k}  (disease $-$ control)")
-        ax.set_xlabel("birth bin")
-        ax.set_ylabel("persistence bin")
+        ax.scatter(to_x(xs), to_y(ys), marker="s", facecolors="none",
+                   edgecolors="black", s=40, linewidths=1.0, label="q<0.05")
+        ax.set_title(f"H{k}  (clinical $-$ control)")
+        ax.set_xlabel(xlabel)
+        ax.set_ylabel(ylabel)
         fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
         if sig.any():
             ax.legend(loc="upper right", fontsize=8)
@@ -552,21 +632,72 @@ def plot_pi_difference(pixel_result, homology_dimensions, out_path, title):
     plt.close(fig)
 
 
-def pi_classifier_auc(flat_features, labels, n_splits, n_perm, seed):
-    """Cross-validated PD-vs-control classification on persistence-image
-    vectors, with a label-permutation null for the AUC.
-
-    Returns dict: observed cv AUC (mean over folds), permutation p-value,
-    per-fold AUCs, and the null distribution mean. Uses a scaled logistic
-    regression in a Pipeline (fit inside each fold — no leakage). Falls back
-    gracefully if a class is too small to stratify."""
+def _cv_auc(pi_features, y, n_splits, fold_seed, C):
+    """Per-fold ROC AUCs of a stratified k-fold logistic regression on
+    persistence-image features whose grid is fitted on each training fold
+    (``pi_features``: ``_FoldPersistenceImages``)."""
     from sklearn.pipeline import make_pipeline
     from sklearn.preprocessing import StandardScaler
     from sklearn.linear_model import LogisticRegression
     from sklearn.model_selection import StratifiedKFold
     from sklearn.metrics import roc_auc_score
 
-    X = np.asarray(flat_features, float)
+    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=fold_seed)
+    aucs = []
+    for tr, te in skf.split(np.zeros((len(y), 1)), y):
+        if len(np.unique(y[te])) < 2:
+            continue
+        X = pi_features.features(tr)
+        clf = make_pipeline(
+            StandardScaler(),
+            LogisticRegression(max_iter=1000, C=C, class_weight="balanced"))
+        clf.fit(X[tr], y[tr])
+        prob = clf.predict_proba(X[te])[:, 1]
+        aucs.append(roc_auc_score(y[te], prob))
+    return np.array(aucs)
+
+
+def pi_classifier_auc(diagram_list, labels, homology_dimensions, n_bins,
+                      n_splits, n_perm, seed, C=1.0, n_jobs=1):
+    """Cross-validated clinical-vs-control classification on persistence-image
+    vectors, with a label-permutation null for the AUC.
+
+    Inside each fold, the persistence-image grid, the standardisation and the
+    logistic regression (regularisation ``C``) are fitted on the training
+    participants only, so the held-out participants never influence the
+    features. The null distribution repeats the whole procedure (new
+    stratified folds) on ``n_perm`` label permutations.
+
+    Parameters
+    ----------
+    diagram_list : list[np.ndarray]
+        One persistence diagram per participant.
+    labels : array-like of int
+        1 = clinical group, 0 = control group.
+    homology_dimensions : tuple[int]
+        Homology dimensions of the diagrams.
+    n_bins : int
+        Persistence-image bins per axis.
+    n_splits : int
+        Number of CV folds (reduced to the size of the smaller group).
+    n_perm : int
+        Number of label permutations.
+    seed : int
+        Seed of the folds and permutations.
+    C : float
+        Inverse regularisation strength (``TDA_LOGREG_C``).
+    n_jobs : int
+        Worker processes for the permutations (results do not depend on it).
+
+    Returns
+    -------
+    dict
+        ``auc`` (mean over folds), ``p_perm`` (one-sided permutation p-value),
+        ``fold_aucs`` and ``null_mean``; NaN if a group has fewer than 3
+        participants.
+    """
+    from joblib import Parallel, delayed
+
     y = np.asarray(labels, int)
     n_pos, n_neg = int(y.sum()), int((1 - y).sum())
     min_class = min(n_pos, n_neg)
@@ -574,32 +705,21 @@ def pi_classifier_auc(flat_features, labels, n_splits, n_perm, seed):
         return {"auc": np.nan, "p_perm": np.nan, "fold_aucs": [],
                 "null_mean": np.nan, "note": "too few subjects per group"}
     k = min(n_splits, min_class)
+    pi_features = _FoldPersistenceImages(diagram_list, homology_dimensions, n_bins)
 
-    def _cv_auc(yy, rng_seed):
-        skf = StratifiedKFold(n_splits=k, shuffle=True, random_state=rng_seed)
-        aucs = []
-        for tr, te in skf.split(X, yy):
-            if len(np.unique(yy[te])) < 2:
-                continue
-            clf = make_pipeline(
-                StandardScaler(),
-                LogisticRegression(max_iter=1000, class_weight="balanced"))
-            clf.fit(X[tr], yy[tr])
-            prob = clf.predict_proba(X[te])[:, 1]
-            aucs.append(roc_auc_score(yy[te], prob))
-        return np.array(aucs)
-
-    obs_folds = _cv_auc(y, seed)
+    obs_folds = _cv_auc(pi_features, y, k, seed, C)
     obs = float(np.mean(obs_folds)) if obs_folds.size else np.nan
 
+    # Permuted labels and fold seeds drawn in a fixed order -> identical
+    # results for any n_jobs
     rng = np.random.default_rng(seed)
-    null = []
+    perms = []
     for _ in range(n_perm):
         yp = rng.permutation(y)
-        fa = _cv_auc(yp, int(rng.integers(1e9)))
-        if fa.size:
-            null.append(np.mean(fa))
-    null = np.array(null)
+        perms.append((yp, int(rng.integers(1e9))))
+    fold_aucs = Parallel(n_jobs=n_jobs)(
+        delayed(_cv_auc)(pi_features, yp, k, fseed, C) for yp, fseed in perms)
+    null = np.array([np.mean(fa) for fa in fold_aucs if fa.size])
     # One-sided: how often does the null reach the observed AUC?
     p_perm = (np.sum(null >= obs) + 1) / (null.size + 1) if null.size else np.nan
     return {"auc": obs, "p_perm": float(p_perm),
@@ -618,15 +738,22 @@ def persistence_landscapes(diagram_list, homology_dimensions, n_layers, n_bins):
     landscape is well-defined (this is the averageable stand-in for an
     'average barcode'). giotto returns (n_samples, n_dims*n_layers, n_bins)
     with channels ordered dim-major/layer-minor: channel for dim-index ``di``
-    and layer ``l`` is ``di*n_layers + l``. Also returns the filtration-axis
-    sample points so curves can be plotted against d.
+    and layer ``l`` is ``di*n_layers + l``.
+
+    Returns
+    -------
+    land : np.ndarray
+        (n_samples, n_dims * n_layers, n_bins).
+    samplings : dict
+        ``{dim: (n_bins,) array}``: the filtration values d at which the
+        landscapes of homology dimension ``dim`` are sampled (giotto fits a
+        separate grid per dimension).
     """
     from gtda.diagrams import PersistenceLandscape
     X = _stack_diagrams(diagram_list, homology_dimensions)
     pl = PersistenceLandscape(n_layers=n_layers, n_bins=n_bins)
     land = pl.fit_transform(X)  # (n_samples, n_dims*n_layers, n_bins)
-    # Recover the sample x-axis from the fitted transformer when available.
-    samplings = getattr(pl, "samplings_", None)
+    samplings = {dim: np.asarray(s, float) for dim, s in pl.samplings_.items()}
     return land, samplings
 
 
@@ -668,11 +795,16 @@ def landscape_l2_permutation(land_disease, land_control, n_perm, seed):
 def _draw_group_landscape(ax, land_disease, land_control, n_layers, samplings,
                           disease_name, control_name):
     """Group-mean landscape (layer 1 solid with +/- SEM band, deeper layers
-    faded) on the correlation-threshold axis (|r| = 1 - d)."""
+    faded) on the correlation-threshold axis (|r| = 1 - d).
+
+    ``samplings`` is the (n_bins,) filtration grid d of this homology
+    dimension (``persistence_landscapes(...)[1][dim]``).
+    """
     n_bins = land_disease.shape[2] if land_disease is not None else land_control.shape[2]
-    d = (samplings if samplings is not None and len(np.ravel(samplings)) == n_bins
-         else np.linspace(0.0, 1.0, n_bins))
-    x = 1.0 - np.ravel(d)[:n_bins]          # distance d = 1 - |r|  ->  |r|
+    d = np.ravel(np.asarray(samplings, float))
+    if d.size != n_bins:
+        raise ValueError(f"Landscape grid has {d.size} points, expected {n_bins}.")
+    x = 1.0 - d          # distance d = 1 - |r|  ->  |r|
 
     for land, name, colour in ((land_disease, disease_name, "tab:red"),
                                (land_control, control_name, "tab:blue")):
@@ -699,7 +831,8 @@ def plot_group_landscape(land_disease, land_control, di, n_layers, samplings,
     the most prominent, drawn solid; deeper layers faded), PD vs control, with
     a +/- SEM band on layer 1, on the same correlation axis as the Betti
     curves. ``land_*`` are (n_subjects, n_channels, n_bins) for this
-    dimension only (already sliced to that dim's channels)."""
+    dimension only (already sliced to that dim's channels); ``samplings`` is
+    the (n_bins,) filtration grid of this dimension."""
     fig, ax = plt.subplots(figsize=(7.5, 5))
     _draw_group_landscape(ax, land_disease, land_control, n_layers, samplings,
                           disease_name, control_name)
@@ -807,6 +940,18 @@ def scalar_features_from_diagram(diagram, homology_dimensions):
     the infinity sentinel by FlagserPersistence, so their lifetime is large
     but finite and enters the sums like any other feature. This keeps the
     features comparable across subjects (all diagrams share the sentinel).
+
+    Consequences for H0 (every kinectome graph ends connected, so there is
+    exactly one essential H0 class with lifetime = ``TDA_INFINITY_SENTINEL``):
+
+    - ``H0_max_pers`` always equals the sentinel and ``H0_n_features`` is the
+      number of nodes (minus classes of zero lifetime), i.e. both are (near)
+      constant across participants; constant features are not tested (see
+      ``compare_feature``);
+    - ``H0_total_pers``, ``H0_mean_pers`` and ``H0_entropy`` include the
+      sentinel lifetime, so their values depend on the arbitrary choice of
+      ``TDA_INFINITY_SENTINEL`` (for ``H0_total_pers`` it only adds the same
+      constant to every participant, which leaves the group test unchanged).
     """
     births, deaths, dims = diagram[:, 0], diagram[:, 1], diagram[:, 2]
     feats = {}
@@ -864,6 +1009,10 @@ def _rank_biserial(a, b, u_stat):
 def compare_feature(disease_vals, control_vals, alpha_normality=0.05, remove_outliers=None):
     """Distribution-aware two-sample comparison of one feature.
 
+    - A feature with the same value in every participant of both groups
+      (zero variance before outlier removal) is not tested: ``test`` =
+      ``'not_tested_constant'`` and ``p`` = NaN, so it stays out of any FDR
+      family (``_fdr_bh`` ignores NaN).
     - Outliers removed within each group first (``remove_outliers``; None =
       ``REMOVE_OUTLIERS`` from config, with ``OUTLIER_IQR_K``).
     - Shapiro-Wilk normality on each group (needs n >= 3).
@@ -883,6 +1032,19 @@ def compare_feature(disease_vals, control_vals, alpha_normality=0.05, remove_out
     d = d[~np.isnan(d)]
     c = np.asarray(control_vals, float)
     c = c[~np.isnan(c)]
+
+    pooled = np.concatenate([d, c])
+    if pooled.size and np.all(pooled == pooled[0]):
+        return {
+            "n_disease": int(d.size), "n_control": int(c.size),
+            "n_outliers_disease": 0, "n_outliers_control": 0,
+            "mean_disease": float(d.mean()) if d.size else np.nan,
+            "mean_control": float(c.mean()) if c.size else np.nan,
+            "median_disease": float(np.median(d)) if d.size else np.nan,
+            "median_control": float(np.median(c)) if c.size else np.nan,
+            "test": "not_tested_constant", "stat": np.nan, "p": np.nan,
+            "effect_name": None, "effect": np.nan, "normal": None,
+        }
 
     # Outliers within each group
     n_out_d = n_out_c = 0
@@ -929,26 +1091,21 @@ def compare_feature(disease_vals, control_vals, alpha_normality=0.05, remove_out
     return res
 
 
-def _fdr_bh(pvals):
-    """Benjamini-Hochberg FDR. Returns (rejected, qvalues) aligned to input.
-    NaN p-values are passed through as NaN and excluded from the correction."""
+def _fdr_bh(pvals, alpha=0.05):
+    """Benjamini-Hochberg FDR (``statsmodels`` ``multipletests('fdr_bh')``).
+
+    Returns (rejected, qvalues) aligned to the input. NaN p-values (e.g.
+    constant features that were not tested) are passed through as NaN, are
+    never rejected and are excluded from the family.
+    """
+    from statsmodels.stats.multitest import multipletests
     p = np.asarray(pvals, float)
-    q = np.full_like(p, np.nan)
+    q = np.full(p.shape, np.nan)
     rej = np.zeros(p.shape, bool)
-    finite = np.where(~np.isnan(p))[0]
-    if finite.size == 0:
-        return rej, q
-    pv = p[finite]
-    order = np.argsort(pv)
-    ranked = pv[order]
-    m = ranked.size
-    qv = ranked * m / (np.arange(1, m + 1))
-    qv = np.minimum.accumulate(qv[::-1])[::-1]  # enforce monotonicity
-    qv = np.clip(qv, 0, 1)
-    q_full = np.empty(m)
-    q_full[order] = qv
-    q[finite] = q_full
-    rej[finite] = q_full < 0.05
+    finite = ~np.isnan(p)
+    if finite.any():
+        rej[finite], q[finite], _, _ = multipletests(p[finite], alpha=alpha,
+                                                     method="fdr_bh")
     return rej, q
 
 
@@ -986,7 +1143,7 @@ def _draw_group_betti(ax, betti_disease, betti_control, filter_thresholds, dim,
 
 def plot_group_betti_curves(betti_disease, betti_control, filter_thresholds,
                             dim, out_path, title, sig_mask=None,
-                            disease_name="Disease", control_name="Control"):
+                            disease_name="Disease", control_name=CONTROL_GROUP):
     """Group-mean Betti curves (mean +/- SEM) for one homology dimension.
     ``betti_*`` are (n_subjects, n_thresholds) arrays. ``sig_mask`` (optional,
     length n_thresholds) marks thresholds with a significant group difference.
@@ -1021,198 +1178,231 @@ def plot_group_topology(betti_disease, betti_control, filter_thresholds, sig_mas
     plt.close(fig)
 
 
+def _subject_level_tests(task, kinematic, direction, dis_idx, ctl_idx, diagrams,
+                         homology_dimensions, filter_thresholds, distance_values,
+                         stats_dir, disease_name, control_name, pi_n_bins, n_perm,
+                         cv_folds, pl_n_layers, pl_n_bins, seed, logreg_c, n_jobs):
+    """Subject-level tests and figures of one (task, kinematic, direction)
+    stratum: scalar features (FDR), group-mean Betti curves, persistence
+    images (pixel-wise test + classifier) and persistence landscapes (L2
+    permutation test). Returns the result rows (see ``run_group_comparison``).
+    """
+    out_rows = []
+
+    # ---- scalar features per subject ----
+    dis_feats = [scalar_features_from_diagram(diagrams[i], homology_dimensions)
+                 for i in dis_idx]
+    ctl_feats = [scalar_features_from_diagram(diagrams[i], homology_dimensions)
+                 for i in ctl_idx]
+    feature_names = list(dis_feats[0].keys())
+
+    rows, pvals = [], []
+    for fname in feature_names:
+        dvals = [f[fname] for f in dis_feats]
+        cvals = [f[fname] for f in ctl_feats]
+        r = compare_feature(dvals, cvals)
+        r.update(task=task, kinematic=kinematic, direction=direction,
+                 feature=fname)
+        rows.append(r)
+        pvals.append(r["p"])
+
+    # FDR across all features within this stratum.
+    rejected, qvals = _fdr_bh(pvals)
+    for r, q, rej in zip(rows, qvals, rejected):
+        r["q_fdr"] = float(q) if not np.isnan(q) else np.nan
+        # constant features are not tested and not part of the FDR family
+        r["correction"] = "not_tested" if r["test"] == "not_tested_constant" else "fdr_bh"
+        r["significant"] = bool(rej)
+    out_rows.extend(rows)
+
+    # ---- group-mean Betti curves per dimension ----
+    betti_by_dim = {}   # kept for the combined Betti + landscape figure
+    for k in homology_dimensions:
+        b_dis = np.stack([
+            betti_curve_from_diagram(diagrams[i], homology_dimensions,
+                                     distance_values)[k]
+            for i in dis_idx])
+        b_ctl = np.stack([
+            betti_curve_from_diagram(diagrams[i], homology_dimensions,
+                                     distance_values)[k]
+            for i in ctl_idx])
+
+        # Pointwise test across thresholds + FDR over thresholds.
+        pw_p = []
+        for ti in range(len(filter_thresholds)):
+            rr = compare_feature(b_dis[:, ti], b_ctl[:, ti])
+            pw_p.append(rr["p"])
+        _, pw_q = _fdr_bh(pw_p)
+        sig_mask = np.array([(not np.isnan(q)) and q < 0.05 for q in pw_q])
+
+        title = f"{task} | {kinematic} | {direction}"
+        out_png = (stats_dir /
+                   f"betti_group_{task}_{kinematic}_{direction}_H{k}.png")
+        plot_group_betti_curves(
+            b_dis, b_ctl, filter_thresholds, k, out_png, title,
+            sig_mask=sig_mask, disease_name=disease_name,
+            control_name=control_name)
+        betti_by_dim[k] = (b_dis, b_ctl, sig_mask)
+
+    # ---- persistence images: pixel-wise heatmap + classifier ----
+    strat_title = f"{task} | {kinematic} | {direction}"
+    try:
+        dis_diags = [diagrams[i] for i in dis_idx]
+        ctl_diags = [diagrams[i] for i in ctl_idx]
+
+        # Pixel-wise test: one persistence-image fit on both groups together,
+        # so all images share the same grid (giotto fits the grid to the data
+        # of each call). The grid uses no group labels, so this is not a
+        # leak for the test. The classifier below fits its own grid inside
+        # every CV fold.
+        all_diags = dis_diags + ctl_diags
+        img_all, _, pi_samplings = persistence_images(
+            all_diags, homology_dimensions, n_bins=pi_n_bins,
+            return_samplings=True)
+        n_d = len(dis_diags)
+        img_dis, img_ctl = img_all[:n_d], img_all[n_d:]
+        flat_all_labels = np.array([1] * n_d + [0] * len(ctl_diags))
+
+        pixel_res = pi_pixelwise_difference(img_dis, img_ctl)
+        plot_pi_difference(
+            pixel_res, homology_dimensions,
+            stats_dir / f"pi_diff_{task}_{kinematic}_{direction}.png",
+            strat_title, samplings=pi_samplings)
+        n_sig_pix = sum(int(pixel_res[di]["sig"].sum())
+                        for di in range(len(homology_dimensions)))
+
+        clf = pi_classifier_auc(all_diags, flat_all_labels, homology_dimensions,
+                                pi_n_bins, n_splits=cv_folds, n_perm=n_perm,
+                                seed=seed, C=logreg_c, n_jobs=n_jobs)
+        out_rows.append({
+            "task": task, "kinematic": kinematic, "direction": direction,
+            "feature": "persistence_image_classifier_AUC",
+            "test": "logreg_cv_permutation", "normal": None,
+            "n_disease": n_d, "n_control": len(ctl_diags),
+            "mean_disease": np.nan, "mean_control": np.nan,
+            "median_disease": np.nan, "median_control": np.nan,
+            "stat": clf["auc"], "p": clf["p_perm"],
+            "q_fdr": np.nan,  # single test, not part of the feature FDR family
+            "correction": "none",
+            "significant": (not np.isnan(clf["p_perm"]))
+                           and clf["p_perm"] < 0.05,
+            "effect_name": "cv_AUC", "effect": clf["auc"],
+        })
+        print(f"  [{strat_title}] persistence image: "
+              f"{n_sig_pix} pixel(s) FDR-sig; "
+              f"classifier AUC={clf['auc']:.3f} "
+              f"(perm p={clf['p_perm']}).")
+    except Exception as e:  # keep the pipeline running on PI failure
+        print(f"  [{strat_title}] persistence-image step skipped: {e}")
+
+    # ---- persistence landscapes: group-mean figure + L2 perm test ----
+    try:
+        dis_diags = [diagrams[i] for i in dis_idx]
+        ctl_diags = [diagrams[i] for i in ctl_idx]
+        n_d = len(dis_diags)
+        # One landscape fit on the pooled set -> shared sampling grid.
+        land_all, samplings = persistence_landscapes(
+            dis_diags + ctl_diags, homology_dimensions,
+            n_layers=pl_n_layers, n_bins=pl_n_bins)
+        land_dis, land_ctl = land_all[:n_d], land_all[n_d:]
+
+        for di, k in enumerate(homology_dimensions):
+            ch = _dim_channels(di, pl_n_layers)
+            ld = land_dis[:, ch, :]
+            lc = land_ctl[:, ch, :]
+            perm = landscape_l2_permutation(ld, lc, n_perm=n_perm, seed=seed)
+            plot_group_landscape(
+                ld, lc, k, pl_n_layers, samplings[k],
+                stats_dir / f"landscape_group_{task}_{kinematic}_{direction}_H{k}.png",
+                strat_title, disease_name, control_name)
+            b_dis, b_ctl, sig_mask = betti_by_dim[k]
+            plot_group_topology(
+                b_dis, b_ctl, filter_thresholds, sig_mask, ld, lc, pl_n_layers,
+                samplings[k], k,
+                stats_dir / f"topology_group_{task}_{kinematic}_{direction}_H{k}.png",
+                strat_title, disease_name, control_name)
+            out_rows.append({
+                "task": task, "kinematic": kinematic, "direction": direction,
+                "feature": f"H{k}_landscape_L2",
+                "test": "landscape_l2_permutation", "normal": None,
+                "n_disease": n_d, "n_control": len(ctl_diags),
+                "mean_disease": np.nan, "mean_control": np.nan,
+                "median_disease": np.nan, "median_control": np.nan,
+                "stat": perm["l2"], "p": perm["p_perm"],
+                "q_fdr": np.nan,  # single test, not part of the feature FDR family
+                "correction": "none",
+                "significant": (not np.isnan(perm["p_perm"]))
+                               and perm["p_perm"] < 0.05,
+                "effect_name": "landscape_L2", "effect": perm["l2"],
+            })
+            print(f"  [{strat_title}] H{k} landscape L2={perm['l2']:.4g} "
+                  f"(perm p={perm['p_perm']}).")
+    except Exception as e:
+        print(f"  [{strat_title}] persistence-landscape step skipped: {e}")
+
+    return out_rows
+
+
 def run_group_comparison(items, diagrams, homology_dimensions,
                          filter_thresholds, distance_values, out_root,
                          disease_name, control_name, pi_n_bins, n_perm,
                          cv_folds, pl_n_layers, pl_n_bins, seed,
-                         cross_cycle_scalars=None):
-    """Subject-level group comparison of TDA features + Betti curves.
+                         cross_cycle_scalars=None, logreg_c=1.0, n_jobs=1):
+    """Group comparison of TDA features, per (task, kinematic, direction).
 
-    Only subject-level items are used for the scalar/Betti/PI tests (cycles are
-    not independent across subjects and must not be pooled). Comparison is run
-    separately per (task, kinematic, direction) stratum so unlike graphs are
-    never mixed. Per stratum it writes:
+    Only subject-level items are used for the scalar/Betti/PI/landscape tests
+    (cycles are not independent across subjects and must not be pooled).
+    Comparison is run separately per (task, kinematic, direction) stratum so
+    unlike graphs are never mixed. Per stratum with subject-level graphs of
+    both groups it writes (``_subject_level_tests``):
       - scalar-feature statistics (into the combined CSV),
       - a group-mean Betti-curve figure per dimension,
       - a persistence-image difference heatmap (pixel-wise test, FDR) + a
-        cross-validated classifier AUC with a permutation p-value,
+        cross-validated classifier AUC (``logreg_c``) with a permutation
+        p-value,
       - group-mean persistence landscapes + an L2 permutation test.
 
     ``cross_cycle_scalars`` (optional): dict
         {(task, kinematic, direction): {'disease': [means], 'control': [means]}}
         of per-subject mean consecutive-cycle bottleneck distances. When given,
         each stratum's topological stride-to-stride variability is added to the
-        combined test table as feature 'cross_cycle_bottleneck_mean'.
-    """
-    # Keep only subject-level graphs, carrying their group + stratum keys.
-    sub_idx = [i for i, it in enumerate(items) if it["level"] == "subject"]
-    if not sub_idx:
-        print("\nNo subject-level graphs — skipping group comparison "
-              "(cycle-level data are not pooled across subjects).")
-        return
+        combined test table as feature 'cross_cycle_bottleneck_mean'. This
+        test also runs without subject-level graphs (``TDA_LEVELS = ['cycle']``).
 
+    ``n_jobs``: worker processes for the classifier permutations.
+    """
+    # Subject-level graphs, by stratum
     strata = defaultdict(list)  # (task, kinematic, direction) -> list of idx
-    for i in sub_idx:
-        it = items[i]
-        strata[(it["task"], it["kinematic"], it["direction"])].append(i)
+    for i, it in enumerate(items):
+        if it["level"] == "subject":
+            strata[(it["task"], it["kinematic"], it["direction"])].append(i)
+
+    all_keys = sorted(set(strata) | set(cross_cycle_scalars or {}))
+    if not all_keys:
+        print("\nNo subject-level graphs and no cross-cycle values — skipping "
+              "the group comparison (cycle-level graphs are not pooled across subjects).")
+        return
 
     stats_dir = out_root / "group_comparison"
     stats_dir.mkdir(parents=True, exist_ok=True)
 
     all_rows = []
-    for (task, kinematic, direction), idxs in sorted(strata.items()):
-        # Split indices by group.
+    for (task, kinematic, direction) in all_keys:
+        # Split subject-level indices by group.
+        idxs = strata.get((task, kinematic, direction), [])
         dis_idx = [i for i in idxs if items[i]["group"] == disease_name]
         ctl_idx = [i for i in idxs if items[i]["group"] == control_name]
-        if not dis_idx or not ctl_idx:
+        if idxs and (not dis_idx or not ctl_idx):
             print(f"  [{task}/{kinematic}/{direction}] missing one group "
-                  f"(disease={len(dis_idx)}, control={len(ctl_idx)}) — skipped.")
-            continue
+                  f"(disease={len(dis_idx)}, control={len(ctl_idx)}) — "
+                  f"subject-level tests skipped.")
 
-        # ---- scalar features per subject ----
-        dis_feats = [scalar_features_from_diagram(diagrams[i], homology_dimensions)
-                     for i in dis_idx]
-        ctl_feats = [scalar_features_from_diagram(diagrams[i], homology_dimensions)
-                     for i in ctl_idx]
-        feature_names = list(dis_feats[0].keys())
-
-        rows, pvals = [], []
-        for fname in feature_names:
-            dvals = [f[fname] for f in dis_feats]
-            cvals = [f[fname] for f in ctl_feats]
-            r = compare_feature(dvals, cvals)
-            r.update(task=task, kinematic=kinematic, direction=direction,
-                     feature=fname)
-            rows.append(r)
-            pvals.append(r["p"])
-
-        # FDR across all features within this stratum.
-        rejected, qvals = _fdr_bh(pvals)
-        for r, q, rej in zip(rows, qvals, rejected):
-            r["q_fdr"] = float(q) if not np.isnan(q) else np.nan
-            r["correction"] = "fdr_bh"
-            r["significant"] = bool(rej)
-        all_rows.extend(rows)
-
-        # ---- group-mean Betti curves per dimension ----
-        betti_by_dim = {}   # kept for the combined Betti + landscape figure
-        for k in homology_dimensions:
-            b_dis = np.stack([
-                betti_curve_from_diagram(diagrams[i], homology_dimensions,
-                                         distance_values)[k]
-                for i in dis_idx])
-            b_ctl = np.stack([
-                betti_curve_from_diagram(diagrams[i], homology_dimensions,
-                                         distance_values)[k]
-                for i in ctl_idx])
-
-            # Pointwise test across thresholds + FDR over thresholds.
-            pw_p = []
-            for ti in range(len(filter_thresholds)):
-                rr = compare_feature(b_dis[:, ti], b_ctl[:, ti])
-                pw_p.append(rr["p"])
-            _, pw_q = _fdr_bh(pw_p)
-            sig_mask = np.array([(not np.isnan(q)) and q < 0.05 for q in pw_q])
-
-            title = f"{task} | {kinematic} | {direction}"
-            out_png = (stats_dir /
-                       f"betti_group_{task}_{kinematic}_{direction}_H{k}.png")
-            plot_group_betti_curves(
-                b_dis, b_ctl, filter_thresholds, k, out_png, title,
-                sig_mask=sig_mask, disease_name=disease_name,
-                control_name=control_name)
-            betti_by_dim[k] = (b_dis, b_ctl, sig_mask)
-
-        # ---- persistence images: pixel-wise heatmap + classifier ----
-        strat_title = f"{task} | {kinematic} | {direction}"
-        try:
-            dis_diags = [diagrams[i] for i in dis_idx]
-            ctl_diags = [diagrams[i] for i in ctl_idx]
-
-            # One persistence-image fit on both groups together, so all images
-            # share the same grid (giotto fits the grid to the data of each call)
-            all_diags = dis_diags + ctl_diags
-            img_all, flat_all = persistence_images(
-                all_diags, homology_dimensions, n_bins=pi_n_bins)
-            n_d = len(dis_diags)
-            img_dis, img_ctl = img_all[:n_d], img_all[n_d:]
-            flat_all_labels = np.array([1] * n_d + [0] * len(ctl_diags))
-
-            pixel_res = pi_pixelwise_difference(img_dis, img_ctl)
-            plot_pi_difference(
-                pixel_res, homology_dimensions,
-                stats_dir / f"pi_diff_{task}_{kinematic}_{direction}.png",
-                strat_title)
-            n_sig_pix = sum(int(pixel_res[di]["sig"].sum())
-                            for di in range(len(homology_dimensions)))
-
-            clf = pi_classifier_auc(flat_all, flat_all_labels,
-                                    n_splits=cv_folds, n_perm=n_perm, seed=seed)
-            all_rows.append({
-                "task": task, "kinematic": kinematic, "direction": direction,
-                "feature": "persistence_image_classifier_AUC",
-                "test": "logreg_cv_permutation", "normal": None,
-                "n_disease": n_d, "n_control": len(ctl_diags),
-                "mean_disease": np.nan, "mean_control": np.nan,
-                "median_disease": np.nan, "median_control": np.nan,
-                "stat": clf["auc"], "p": clf["p_perm"],
-                "q_fdr": np.nan,  # single test, not part of the feature FDR family
-                "correction": "none",
-                "significant": (not np.isnan(clf["p_perm"]))
-                               and clf["p_perm"] < 0.05,
-                "effect_name": "cv_AUC", "effect": clf["auc"],
-            })
-            print(f"  [{strat_title}] persistence image: "
-                  f"{n_sig_pix} pixel(s) FDR-sig; "
-                  f"classifier AUC={clf['auc']:.3f} "
-                  f"(perm p={clf['p_perm']}).")
-        except Exception as e:  # keep the pipeline running on PI failure
-            print(f"  [{strat_title}] persistence-image step skipped: {e}")
-
-        # ---- persistence landscapes: group-mean figure + L2 perm test ----
-        try:
-            dis_diags = [diagrams[i] for i in dis_idx]
-            ctl_diags = [diagrams[i] for i in ctl_idx]
-            n_d = len(dis_diags)
-            # One landscape fit on the pooled set -> shared sampling grid.
-            land_all, samplings = persistence_landscapes(
-                dis_diags + ctl_diags, homology_dimensions,
-                n_layers=pl_n_layers, n_bins=pl_n_bins)
-            land_dis, land_ctl = land_all[:n_d], land_all[n_d:]
-
-            for di, k in enumerate(homology_dimensions):
-                ch = _dim_channels(di, pl_n_layers)
-                ld = land_dis[:, ch, :]
-                lc = land_ctl[:, ch, :]
-                perm = landscape_l2_permutation(ld, lc, n_perm=n_perm, seed=seed)
-                plot_group_landscape(
-                    ld, lc, k, pl_n_layers, samplings,
-                    stats_dir / f"landscape_group_{task}_{kinematic}_{direction}_H{k}.png",
-                    strat_title, disease_name, control_name)
-                b_dis, b_ctl, sig_mask = betti_by_dim[k]
-                plot_group_topology(
-                    b_dis, b_ctl, filter_thresholds, sig_mask, ld, lc, pl_n_layers,
-                    samplings, k,
-                    stats_dir / f"topology_group_{task}_{kinematic}_{direction}_H{k}.png",
-                    strat_title, disease_name, control_name)
-                all_rows.append({
-                    "task": task, "kinematic": kinematic, "direction": direction,
-                    "feature": f"H{k}_landscape_L2",
-                    "test": "landscape_l2_permutation", "normal": None,
-                    "n_disease": n_d, "n_control": len(ctl_diags),
-                    "mean_disease": np.nan, "mean_control": np.nan,
-                    "median_disease": np.nan, "median_control": np.nan,
-                    "stat": perm["l2"], "p": perm["p_perm"],
-                    "q_fdr": np.nan,  # single test, not part of the feature FDR family
-                    "correction": "none",
-                    "significant": (not np.isnan(perm["p_perm"]))
-                                   and perm["p_perm"] < 0.05,
-                    "effect_name": "landscape_L2", "effect": perm["l2"],
-                })
-                print(f"  [{strat_title}] H{k} landscape L2={perm['l2']:.4g} "
-                      f"(perm p={perm['p_perm']}).")
-        except Exception as e:
-            print(f"  [{strat_title}] persistence-landscape step skipped: {e}")
+        if dis_idx and ctl_idx:
+            all_rows.extend(_subject_level_tests(
+                task, kinematic, direction, dis_idx, ctl_idx, diagrams,
+                homology_dimensions, filter_thresholds, distance_values,
+                stats_dir, disease_name, control_name, pi_n_bins, n_perm,
+                cv_folds, pl_n_layers, pl_n_bins, seed, logreg_c, n_jobs))
 
         # ---- cross-cycle bottleneck variability rollup (if provided) ----
         if cross_cycle_scalars and (task, kinematic, direction) in cross_cycle_scalars:
@@ -1245,10 +1435,12 @@ def run_group_comparison(items, diagrams, homology_dimensions,
 
     sig_mask = df["significant"].astype(bool)
     fdr_mask = df["correction"] == "fdr_bh"
+    n_const = int((df["test"] == "not_tested_constant").sum())
     print(f"\nGroup comparison written to {csv_path}")
-    print(f"  {len(df)} test(s) across {len(strata)} stratum/strata: "
+    print(f"  {len(df) - n_const} test(s) across {len(all_keys)} stratum/strata: "
           f"{int((sig_mask & fdr_mask).sum())} significant scalar feature(s) after FDR, "
-          f"{int((sig_mask & ~fdr_mask).sum())} significant single test(s) (uncorrected).")
+          f"{int((sig_mask & ~fdr_mask).sum())} significant single test(s) (uncorrected); "
+          f"{n_const} constant feature(s) not tested.")
     for _, r in df[sig_mask].iterrows():
         q_txt = f"q={r['q_fdr']:.4g}" if r["correction"] == "fdr_bh" else "uncorrected"
         print(f"    * {r['task']}/{r['kinematic']}/{r['direction']} "
@@ -1261,18 +1453,43 @@ def run_group_comparison(items, diagrams, homology_dimensions,
 # --------------------------------------------------------------------------- #
 
 def tda_main(diagnosis, kinematics_list, task_names, tracking_systems, runs,
-             pd_on, base_path, marker_list_affect, result_base_path, full,
+             pd_on, marker_list_affect, result_base_path, full,
              correlation_method):
     """Persistent homology of the kinectomes and group comparison (see module docstring).
 
-    Parameters follow the other ``*_main`` entry points; all TDA settings are
-    read from ``config.py`` (``TDA_*``). Outputs go to
-    ``result_base_path/tda/``.
+    All TDA settings are read from ``config.py`` (``TDA_*``, ``N_JOBS``).
+    Outputs go to ``result_base_path/tda/``.
+
+    Parameters
+    ----------
+    diagnosis : list[str]
+        Diagnosis column(s) defining the clinical group (``DIAGNOSIS``).
+    kinematics_list : list[str]
+        Kinematic signal(s) (``KINEMATICS``; main.py checks it has one entry).
+    task_names : list[str]
+        Tasks to analyse (``TASK_NAMES``).
+    tracking_systems : list[str]
+        Tracking system(s) (``TRACKING_SYSTEMS``; one entry).
+    runs : list[str]
+        Medication condition (``RUN``; one entry). Participants in ``pd_on``
+        are always loaded as ``'on'``, controls without a condition.
+    pd_on : list[str]
+        Clinical participants whose files lack the run token (``PD_ON``).
+    marker_list_affect : list[str]
+        Marker names in kinectome order (``MARKER_LIST_AFFECT``).
+    result_base_path : str or Path
+        Results folder (``RESULT_BASE_PATH``).
+    full : bool
+        Full (True) or directional (False) kinectomes (``FULL``).
+    correlation_method : str
+        Correlation method of the kinectomes (``CORRELATION``).
     """
-    from config import (TDA_CROSS_CYCLE_THRESHOLD, TDA_CV_FOLDS, TDA_HOMOLOGY_DIMENSIONS,
-                        TDA_INFINITY_SENTINEL, TDA_LANDSCAPE_BINS, TDA_LANDSCAPE_LAYERS,
-                        TDA_LEVELS, TDA_N_PERMUTATIONS, TDA_PI_BINS, TDA_RANDOM_SEED,
-                        TDA_THRESHOLD_START, TDA_THRESHOLD_STEP, TDA_THRESHOLD_STOP)
+    from config import (N_JOBS, TDA_CROSS_CYCLE_THRESHOLD, TDA_CV_FOLDS,
+                        TDA_HOMOLOGY_DIMENSIONS, TDA_INFINITY_SENTINEL,
+                        TDA_LANDSCAPE_BINS, TDA_LANDSCAPE_LAYERS, TDA_LEVELS,
+                        TDA_LOGREG_C, TDA_N_PERMUTATIONS, TDA_PI_BINS,
+                        TDA_RANDOM_SEED, TDA_THRESHOLD_START, TDA_THRESHOLD_STEP,
+                        TDA_THRESHOLD_STOP)
 
     filter_thresholds = np.arange(TDA_THRESHOLD_START,
                                   TDA_THRESHOLD_STOP + 1e-9,
@@ -1328,8 +1545,8 @@ def tda_main(diagnosis, kinematics_list, task_names, tracking_systems, runs,
     print("  subject-level: one diagram per subject (intra-subject topology).")
     print("  cycle-level:   one diagram per gait cycle (inter-cycle topology).")
 
-    disease_name = f"{diagnosis[0][10:].capitalize()}"
-    control_name = "Control"
+    disease_name = clinical_group_name(diagnosis)
+    control_name = CONTROL_GROUP
 
     # -------------------------------------------------------------------- #
     # Cross-cycle survival (within-subject stride-to-stride topology).
@@ -1379,12 +1596,13 @@ def tda_main(diagnosis, kinematics_list, task_names, tracking_systems, runs,
         print(f"  per-subject cross-cycle plots saved under {cc_dir}")
 
     # -------------------------------------------------------------------- #
-    # Subject-level group comparison: scalar features + group-mean Betti
-    # curves + persistence-image heatmap/classifier, plus the cross-cycle
-    # variability rollup. Skipped automatically if 'subject' not in levels.
+    # Group comparison: subject-level scalar features + group-mean Betti
+    # curves + persistence-image heatmap/classifier + landscapes (needs the
+    # 'subject' level), and the cross-cycle variability test (needs the
+    # 'cycle' level; also runs with TDA_LEVELS = ['cycle'] only).
     # -------------------------------------------------------------------- #
     print("\n" + "=" * 64)
-    print("GROUP COMPARISON (subject level, distribution-aware)")
+    print("GROUP COMPARISON (distribution-aware)")
     print("  normal (Shapiro) -> Welch t-test + Cohen's d")
     print("  non-normal       -> Mann-Whitney U + rank-biserial r")
     print("  FDR: Benjamini-Hochberg within each task/kinematic/direction")
@@ -1395,6 +1613,7 @@ def tda_main(diagnosis, kinematics_list, task_names, tracking_systems, runs,
         pi_n_bins=TDA_PI_BINS, n_perm=TDA_N_PERMUTATIONS, cv_folds=TDA_CV_FOLDS,
         pl_n_layers=TDA_LANDSCAPE_LAYERS, pl_n_bins=TDA_LANDSCAPE_BINS,
         seed=TDA_RANDOM_SEED, cross_cycle_scalars=cross_cycle_scalars,
+        logreg_c=TDA_LOGREG_C, n_jobs=N_JOBS,
     )
 
 # =============================================================================
@@ -1412,62 +1631,140 @@ def tda_main(diagnosis, kinematics_list, task_names, tracking_systems, runs,
 #       matches their own target half better than anyone else's (nearest
 #       neighbour). Above-chance identification = a genuine personal fingerprint.
 # Features: persistence images (+ optional scalar summaries) from the diagrams.
-# Runs raw AND magnitude-normalised (unit mean |edge|) so that discrimination
-# cannot be attributed to overall coupling strength / speed alone.
+# Runs raw AND normalised (largest off-diagonal |r| scaled to 1, see
+# _normalise_matrix) so that discrimination cannot be attributed to the overall
+# coupling strength / speed alone.
 
 def _normalise_matrix(M):
-    """Scale a correlation matrix to unit mean absolute off-diagonal value."""
+    """Divide a correlation matrix by its largest off-diagonal |r|.
+
+    "Normalised" in the fingerprinting means: every value of the matrix is
+    divided by ``m = max |M[i, j]|`` over the off-diagonal entries (i != j)
+    of that matrix, so the strongest coupling becomes |w| = 1 and all
+    off-diagonal values stay in [-1, 1] (distances ``1 - |w|`` stay in
+    [0, 1]). The sign and the rank order of the edges are unchanged, so the
+    filtration adds the edges in the same order as for the raw matrix; the
+    edge filtration values become ``d_norm = 1 - (1 - d_raw) / m`` (the
+    strongest edge enters at d = 0; vertices stay at d = 0). This removes
+    the overall coupling level of the participant (a global scale factor)
+    and keeps the relative structure. The diagonal is ignored later
+    (distance 0). A matrix with m = 0 (or only NaN off the diagonal) is
+    returned unchanged.
+    """
     M = np.asarray(M, float)
     off = ~np.eye(M.shape[0], dtype=bool)
-    lvl = np.nanmean(np.abs(M[off]))
-    return M / lvl if lvl > 0 else M
+    vals = np.abs(M[off])
+    m = np.nanmax(vals) if np.any(~np.isnan(vals)) else np.nan
+    return M / m if np.isfinite(m) and m > 0 else M
 
 
-def _fingerprint_features(diagrams, homology_dimensions, n_bins, use_scalars):
-    """Diagrams -> (n_samples, n_features) matrix: persistence images (+scalars)."""
-    _, flat = persistence_images(diagrams, homology_dimensions, n_bins=n_bins)
-    if not use_scalars:
-        return flat
+def _scalar_feature_matrix(diagrams, homology_dimensions):
+    """(n_samples, n_scalars) matrix of ``scalar_features_from_diagram``
+    (columns in sorted feature-name order)."""
     rows = []
     for dgm in diagrams:
         f = scalar_features_from_diagram(dgm, homology_dimensions)
         rows.append([f[k] for k in sorted(f)])
-    return np.hstack([flat, np.asarray(rows, float)])
+    return np.asarray(rows, float)
 
 
-def _loo_classify(X, y, C, seed):
-    """Leave-one-out logistic regression (regularisation ``C``). Returns (preds, probs) aligned with y."""
-    from sklearn.linear_model import LogisticRegression
+def _fingerprint_features(diagrams, homology_dimensions, n_bins, use_scalars):
+    """Diagrams -> (n_samples, n_features) matrix: persistence images (+scalars),
+    with the image grid fitted on all given diagrams (used for the split-half
+    identification, which fits no model)."""
+    _, flat = persistence_images(diagrams, homology_dimensions, n_bins=n_bins)
+    if not use_scalars:
+        return flat
+    return np.hstack([flat, _scalar_feature_matrix(diagrams, homology_dimensions)])
+
+
+def _loo_splits(diagrams, homology_dimensions, n_bins, use_scalars):
+    """Standardised features of every leave-one-out split.
+
+    For held-out participant i, the persistence-image grid and the
+    standardisation are fitted on the other participants only. The features
+    do not depend on the labels, so they are computed once and reused for
+    every label permutation.
+
+    Returns
+    -------
+    list[tuple]
+        Per participant i: ``(train_idx, Z_train, z_test)``.
+    """
     from sklearn.preprocessing import StandardScaler
-    from sklearn.pipeline import make_pipeline
-    from sklearn.model_selection import LeaveOneOut
 
-    X = np.asarray(X, float); y = np.asarray(y)
+    pi_features = _FoldPersistenceImages(diagrams, homology_dimensions, n_bins)
+    scalars = (_scalar_feature_matrix(diagrams, homology_dimensions)
+               if use_scalars else None)
+    n = len(diagrams)
+    splits = []
+    for i in range(n):
+        tr = np.delete(np.arange(n), i)
+        F = pi_features.features(tr)
+        if scalars is not None:
+            F = np.hstack([F, scalars])
+        scaler = StandardScaler().fit(F[tr])
+        splits.append((tr, scaler.transform(F[tr]), scaler.transform(F[[i]])))
+    return splits
+
+
+def _loo_predict(splits, y, C, seed):
+    """Leave-one-out predictions of a logistic regression (regularisation
+    ``C``) on the precomputed splits of ``_loo_splits``; aligned with ``y``."""
+    from sklearn.linear_model import LogisticRegression
+
+    y = np.asarray(y)
     preds = np.empty(len(y), dtype=object)
-    probs = np.zeros(len(y), float)
-    for tr, te in LeaveOneOut().split(X):
+    for i, (tr, Z_tr, z_te) in enumerate(splits):
         if len(np.unique(y[tr])) < 2:
-            preds[te[0]] = y[tr][0]; probs[te[0]] = 0.5
+            preds[i] = y[tr][0]
             continue
-        clf = make_pipeline(
-            StandardScaler(),
-            LogisticRegression(max_iter=5000, C=C, class_weight='balanced',
-                               random_state=seed))
-        clf.fit(X[tr], y[tr])
-        preds[te[0]] = clf.predict(X[te])[0]
-        cls = list(clf.classes_)
-        probs[te[0]] = float(clf.predict_proba(X[te])[0][cls.index(cls[-1])])
-    return preds, probs
+        clf = LogisticRegression(max_iter=5000, C=C, class_weight='balanced',
+                                 random_state=seed)
+        clf.fit(Z_tr, y[tr])
+        preds[i] = clf.predict(z_te)[0]
+    return preds
 
 
-def _identify_accuracy(feats_a, feats_b, subjects):
+def _balanced_accuracy(y, preds, classes):
+    """Mean over ``classes`` of the share of correct predictions."""
+    accs = []
+    for cl in classes:
+        m = y == cl
+        accs.append(float(np.mean(preds[m] == cl)) if m.any() else np.nan)
+    return float(np.nanmean(accs))
+
+
+def _loo_permutation_p(splits, y, classes, observed, n_perm, C, seed, n_jobs=1):
+    """Label-permutation p-value of the leave-one-out balanced accuracy.
+
+    The labels are shuffled ``n_perm`` times (seeded with ``seed``) and the
+    whole leave-one-out classification is repeated; p = (#{null >= observed}
+    + 1) / (n_perm + 1). Returns (p, null mean); NaN for ``n_perm`` = 0.
+    """
+    from joblib import Parallel, delayed
+
+    if n_perm <= 0:
+        return np.nan, np.nan
+    rng = np.random.default_rng(seed)
+    perms = [rng.permutation(y) for _ in range(n_perm)]
+    null_preds = Parallel(n_jobs=n_jobs)(
+        delayed(_loo_predict)(splits, yp, C, seed) for yp in perms)
+    null = np.array([_balanced_accuracy(yp, pp, classes)
+                     for yp, pp in zip(perms, null_preds)])
+    p = (np.sum(null >= observed) + 1) / (n_perm + 1)
+    return float(p), float(np.mean(null))
+
+
+def _identify_accuracy(feats_a, feats_b):
     """Nearest-neighbour identification: does subject i's half-A match their own
     half-B better than anyone else's? Returns (accuracy, n).
 
     ``feats_a`` and ``feats_b`` must be on the same feature grid and scale
     (see ``tda_fingerprint_main``).
     """
-    A = np.asarray(feats_a, float); B = np.asarray(feats_b, float)
+    A = np.asarray(feats_a, float)
+    B = np.asarray(feats_b, float)
     if A.shape[0] < 2:
         return float('nan'), A.shape[0]
     # correlation distance between feature vectors
@@ -1501,34 +1798,27 @@ def _fp_load_subjects(diagnosis, task, kinematics_list, tracking_systems, runs,
     task_disease_ids, task_control_ids = get_matched_groups_for_task(diagnosis, [task])
     disease = list(task_disease_ids.get(task, []))
     control = list(task_control_ids.get(task, []))
-    pk_name = f"{diagnosis[0][10:].capitalize()}"
+    pk_name = clinical_group_name(diagnosis)
 
     exclude = EXCLUDE_MARKERS_BY_TASK.get(task, [])
-    if full:
-        labels = [f"{m}_{d}" for m in marker_list_affect for d in ['AP', 'ML', 'V']]
-        exp_excl = [f"{m}_{d}" for m in exclude for d in ['AP', 'ML', 'V']]
-    else:
-        labels = list(marker_list_affect)
-        exp_excl = list(exclude)
 
+    # main.py checks that KINEMATICS, TRACKING_SYSTEMS and RUN have one entry
     kinem = kinematics_list[0] if isinstance(kinematics_list, (list, tuple)) else kinematics_list
     tracksys = tracking_systems[0] if isinstance(tracking_systems, (list, tuple)) else tracking_systems
+    run = runs[0] if isinstance(runs, (list, tuple)) else runs
 
     out = []
     for sub_id in disease + control:
-        group = pk_name if sub_id in disease else "Control"
-        run = 'on' if sub_id in pd_on else (None if sub_id in control else
-                                            (runs[0] if isinstance(runs, (list, tuple)) else runs))
+        group = pk_name if sub_id in disease else CONTROL_GROUP
+        sub_run = run_for_subject(sub_id, run, disease, pd_on)
         kinectomes = load_kinectomes(KINECTOME_SAVE_PATH, sub_id, task, tracksys,
-                                     run, kinem, full, correlation_method)
+                                     sub_run, kinem, full, correlation_method)
         if not kinectomes:
             continue
-        if exp_excl:
-            reduced, cur = [], labels
-            for k in kinectomes:
-                k_red, cur = exclude_markers_from_kinectome(k, cur, exp_excl)
-                reduced.append(k_red)
-            kinectomes = reduced
+        if exclude:
+            # Every kinectome is reduced with the ORIGINAL marker list
+            kinectomes = [exclude_markers_from_kinectome(k, marker_list_affect, exclude)[0]
+                          for k in kinectomes]
         cycles = [np.asarray(k, float) for k in kinectomes]
         out.append({'sub_id': sub_id, 'group': group,
                     'mean_corr': np.nanmean(np.stack(cycles, axis=0), axis=0),
@@ -1537,20 +1827,50 @@ def _fp_load_subjects(diagnosis, task, kinematics_list, tracking_systems, runs,
 
 
 def tda_fingerprint_main(diagnosis, kinematics_list, task_names, tracking_systems,
-                         runs, pd_on, base_path, marker_list_affect,
+                         runs, pd_on, marker_list_affect,
                          result_base_path, full, correlation_method):
     """Topological fingerprinting per task (see module docstring).
 
-    Parameters follow the other ``*_main`` entry points; all settings are read
-    from ``config.py`` (``TDA_HOMOLOGY_DIMENSIONS``, ``TDA_INFINITY_SENTINEL``,
-    ``TDA_RANDOM_SEED`` and ``TDA_FP_*``). Outputs go to
-    ``result_base_path/tda/fingerprint/``.
+    All settings are read from ``config.py`` (``TDA_HOMOLOGY_DIMENSIONS``,
+    ``TDA_INFINITY_SENTINEL``, ``TDA_RANDOM_SEED``, ``TDA_FP_*`` and
+    ``N_JOBS``). Only the FIRST entry of ``kinematics_list``,
+    ``tracking_systems`` and ``runs`` is used (main.py checks that each has
+    exactly one). Outputs go to ``result_base_path/tda/fingerprint/``:
+    ``fingerprint_summary.csv`` (balanced accuracy, majority baseline and
+    label-permutation p-value ``p_perm`` per task / direction / mode),
+    ``fingerprint_predictions_<...>.csv`` and
+    ``fingerprint_identification.csv``.
+
+    Parameters
+    ----------
+    diagnosis : list[str]
+        Diagnosis column(s) defining the clinical group (``DIAGNOSIS``).
+    kinematics_list : list[str]
+        Kinematic signal(s) (``KINEMATICS``; main.py checks it has one entry).
+    task_names : list[str]
+        Tasks to analyse (``TASK_NAMES``).
+    tracking_systems : list[str]
+        Tracking system(s) (``TRACKING_SYSTEMS``; one entry).
+    runs : list[str]
+        Medication condition (``RUN``; one entry). Participants in ``pd_on``
+        are always loaded as ``'on'``, controls without a condition.
+    pd_on : list[str]
+        Clinical participants whose files lack the run token (``PD_ON``).
+    marker_list_affect : list[str]
+        Marker names in kinectome order (``MARKER_LIST_AFFECT``).
+    result_base_path : str or Path
+        Results folder (``RESULT_BASE_PATH``).
+    full : bool
+        Full (True) or directional (False) kinectomes (``FULL``).
+    correlation_method : str
+        Correlation method of the kinectomes (``CORRELATION``).
     """
-    from config import (TDA_FP_IDENTIFY, TDA_FP_LOGREG_C, TDA_FP_MIN_CYCLES,
+    from config import (N_JOBS, TDA_FP_IDENTIFY, TDA_FP_LOGREG_C, TDA_FP_MIN_CYCLES,
                         TDA_FP_MIN_IDENTIFY_SUBJECTS, TDA_FP_MIN_SUBJECTS,
-                        TDA_FP_NORMALIZE_MODES, TDA_FP_PI_BINS,
-                        TDA_FP_USE_SCALARS, TDA_HOMOLOGY_DIMENSIONS,
-                        TDA_INFINITY_SENTINEL, TDA_RANDOM_SEED)
+                        TDA_FP_N_PERMUTATIONS, TDA_FP_NORMALIZE_MODES,
+                        TDA_FP_PI_BINS, TDA_FP_USE_SCALARS,
+                        TDA_HOMOLOGY_DIMENSIONS, TDA_INFINITY_SENTINEL,
+                        TDA_RANDOM_SEED)
 
     hom = tuple(TDA_HOMOLOGY_DIMENSIONS)
     out_dir = Path(result_base_path) / "tda" / "fingerprint"
@@ -1593,29 +1913,36 @@ def tda_fingerprint_main(diagnosis, kinematics_list, task_names, tracking_system
 
                 dgms = compute_persistence_diagrams(
                     [weights_to_distance(M) for M in mats], hom, TDA_INFINITY_SENTINEL)
-                X = _fingerprint_features(dgms, hom, TDA_FP_PI_BINS, TDA_FP_USE_SCALARS)
-
-                preds, _ = _loo_classify(X, labels, C=TDA_FP_LOGREG_C, seed=TDA_RANDOM_SEED)
+                # Image grid + standardisation fitted inside every LOO split
+                splits = _loo_splits(dgms, hom, TDA_FP_PI_BINS, TDA_FP_USE_SCALARS)
+                preds = _loo_predict(splits, labels, C=TDA_FP_LOGREG_C, seed=TDA_RANDOM_SEED)
                 classes = sorted(set(labels))
                 dir_tag = "" if full else f"_{direction}"
                 tag = f"{task}{dir_tag}_{'norm' if normalize else 'raw'}"
                 print(f"\n  [{task}{'' if full else ' ' + direction}] normalize={normalize}  "
                       f"(leave-one-out, held-out only)")
-                per_class, accs = {}, []
+                per_class = {}
                 for cl in classes:
                     m = labels == cl
-                    hit = int(np.sum(preds[m] == cl)); n = int(m.sum())
+                    hit = int(np.sum(preds[m] == cl))
+                    n = int(m.sum())
                     per_class[cl] = (hit, n)
-                    accs.append(hit / n if n else np.nan)
                     print(f"      {cl:>10}: {hit}/{n} correct ({100*hit/n:.0f}%)")
                 baseline = max(float(np.mean(labels == cl)) for cl in classes)
-                bal = float(np.nanmean(accs))
+                bal = _balanced_accuracy(labels, preds, classes)
+                p_perm, null_mean = _loo_permutation_p(
+                    splits, labels, classes, bal, TDA_FP_N_PERMUTATIONS,
+                    C=TDA_FP_LOGREG_C, seed=TDA_RANDOM_SEED, n_jobs=N_JOBS)
                 print(f"      balanced accuracy = {bal:.2f} | majority-class baseline "
-                      f"= {baseline:.2f} (chance ~0.50 balanced)")
+                      f"= {baseline:.2f} (chance ~0.50 balanced) | label-permutation "
+                      f"p = {p_perm:.4f} ({TDA_FP_N_PERMUTATIONS} permutations, "
+                      f"null mean = {null_mean:.2f})")
                 pd.DataFrame({'subject': subs, 'true': labels, 'predicted': preds}
                              ).to_csv(out_dir / f"fingerprint_predictions_{tag}.csv", index=False)
                 row = {'task': task, 'direction': direction, 'normalize': normalize,
-                       'n': len(labels), 'balanced_accuracy': bal, 'majority_baseline': baseline}
+                       'n': len(labels), 'balanced_accuracy': bal, 'majority_baseline': baseline,
+                       'p_perm': p_perm, 'n_permutations': TDA_FP_N_PERMUTATIONS,
+                       'null_mean_balanced_accuracy': null_mean}
                 for cl in classes:
                     row[f"{cl}_correct"] = per_class[cl][0]
                     row[f"{cl}_n"] = per_class[cl][1]
@@ -1648,7 +1975,7 @@ def tda_fingerprint_main(diagnosis, kinematics_list, task_names, tracking_system
                         sd[sd == 0] = 1.0
                         Xab = (Xab - mu) / sd
                         Xa, Xb = Xab[:len(id_subs)], Xab[len(id_subs):]
-                        acc, n = _identify_accuracy(Xa, Xb, id_subs)
+                        acc, n = _identify_accuracy(Xa, Xb)
                         print(f"      identification: {acc*100:.0f}% ({int(round(acc*n))}/{n}) "
                               f"matched to themselves | chance = {100/n:.0f}%")
                         ident_rows.append({'task': task, 'direction': direction,
