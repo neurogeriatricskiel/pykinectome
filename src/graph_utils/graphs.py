@@ -39,8 +39,11 @@ def build_graph(kinectome, marker_list):
     Returns
     -------
     list[nx.Graph]
-        Complete weighted undirected graphs, one per direction
-        ([AP, ML, V] or [full]). NaN entries get no edge.
+        Weighted undirected graphs, one per direction ([AP, ML, V] or
+        [full]); complete unless the kinectome has NaN entries, which get no
+        edge. Callers must handle NaN themselves: the centrality analysis
+        skips gait cycles with NaN, the pattern analysis reports participants
+        whose pattern misses an edge.
     """
     from config import GRAPH_WEIGHT_OFFSET
 
@@ -80,9 +83,10 @@ def all_graphs_for_subject(kinectomes, marker_list):
     Parameters
     ----------
     kinectomes : list[np.ndarray]
-        Kinectome matrices, one per gait cycle.
+        Kinectome matrices, one per gait cycle (after any marker exclusion).
     marker_list : list[str]
-        Ordered base marker names.
+        Ordered base marker names of the (reduced) kinectomes; expanded to
+        per-direction labels for full kinectomes (see :func:`build_graph`).
 
     Returns
     -------
@@ -109,12 +113,15 @@ def all_graphs_for_subject(kinectomes, marker_list):
 
 
 def jaccard_complete_communities(comm1, comm2):
-    """Jaccard similarity between two community node sets.
+    """Jaccard similarity between two sets (|intersection| / |union|).
+
+    Used for community node sets (modularity) and for pattern edge sets
+    (patterns; edges given as ``(min(u, v), max(u, v))`` tuples).
 
     Parameters
     ----------
     comm1, comm2 : set or list
-        Nodes of the two communities.
+        Elements of the two sets (nodes, or canonical edge tuples).
 
     Returns
     -------

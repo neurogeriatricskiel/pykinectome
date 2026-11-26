@@ -6,7 +6,8 @@ Pipeline Step 5. Every gait-cycle kinectome is represented as a complete
 weighted graph (body segments = nodes, edge weight = correlation +
 ``GRAPH_WEIGHT_OFFSET``, see ``graphs.build_graph``). For each segment, the
 weighted degree centrality (sum of its edge weights) is computed per gait
-cycle and averaged across the participant's gait cycles.
+cycle and averaged across the participant's gait cycles. Gait cycles whose
+kinectome contains NaN (after marker exclusion) are skipped and counted.
 
 With ``CENTRALITY_WITHIN_COMMUNITY = True`` only edges to segments of the same
 literature community (``CONSENSUS_COMMUNITIES``) are counted.
@@ -33,8 +34,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from src.data_utils.data_loader import exclude_markers_from_kinectome, load_kinectomes
-from src.data_utils.groups import get_matched_groups_for_task
+from src.data_utils.data_loader import (exclude_markers_from_kinectome, kinectome_cache_key,
+                                        load_kinectomes)
+from src.data_utils.groups import (CONTROL_GROUP, clinical_group_name,
+                                   get_matched_groups_for_task, run_for_subject)
 from src.data_utils.plotting import (plot_community_nodal_strength,
                                      plot_community_nodal_strength_single_task)
 from src.data_utils.statistics import analyze_centrality_statistics_by_community
@@ -162,7 +165,9 @@ def export_centrality_to_csv(group_centrality_data, condition_tasks, save_path):
         if task_name in condition_tasks:
             task_mapping[task_name] = condition_tasks[task_name]
         else:
-            task_mapping[task_name] = task_name.replace('walk', '', 1) if task_name.startswith('walk') else task_name
+            # Strip a leading 'walk' ('walkStroop' -> 'Stroop'); other names are kept
+            stripped = task_name[len('walk'):] if task_name.startswith('walk') else ''
+            task_mapping[task_name] = stripped or task_name
 
     # Column order: condition tasks in config order, then the others
     ordered_prefixes = [condition_tasks[t] for t in condition_tasks if t in task_mapping]
@@ -252,18 +257,30 @@ def statistics_to_csv(results, correction_methods, save_file):
         print(f"Saved {save_file.name}")
 
 
-def centrality_main(diagnosis, kinematics_list, task_names, tracking_systems, runs, pd_on, base_path, marker_list, result_base_path, full,
+def centrality_main(diagnosis, kinematics_list, task_names, tracking_systems, runs, pd_on, marker_list, result_base_path, full,
                     correlation_method, consensus_communities):
     """Run the centrality analysis (pipeline Step 5).
 
+    Kinectomes are read from ``KINECTOME_SAVE_PATH``; each task uses its own
+    age-matched groups (``groups.get_matched_groups_for_task``). Gait cycles
+    whose kinectome contains NaN after marker exclusion are skipped (a NaN
+    correlation would otherwise be a missing edge and lower the centrality);
+    the number of skipped cycles is printed per participant.
+
     Parameters
     ----------
-    diagnosis, kinematics_list, task_names, tracking_systems, runs, pd_on :
-        See the other ``*_main`` entry points / ``config.py``.
-    base_path : str or Path
-        Root data directory.
+    diagnosis : list[str]
+        Diagnosis column name(s) defining the clinical group.
+    kinematics_list, tracking_systems, runs : list[str]
+        Kinematic signal, tracking system and medication condition; one entry
+        each (``KINEMATICS``, ``TRACKING_SYSTEMS``, ``RUN``).
+    task_names : list[str]
+        Tasks to analyse (``TASK_NAMES``).
+    pd_on : list[str]
+        Clinical participants measured ON without a run token in the file name.
     marker_list : list[str]
-        Marker names in more-/less-affected order (``MARKER_LIST_AFFECT``).
+        Marker names of the kinectome rows/columns, in more-/less-affected
+        order (``MARKER_LIST_AFFECT``).
     result_base_path : str or Path
         Results folder.
     full : bool
@@ -276,16 +293,19 @@ def centrality_main(diagnosis, kinematics_list, task_names, tracking_systems, ru
     Centrality settings are read from ``config.py`` (``CENTRALITY_*``,
     ``REMOVE_OUTLIERS``, ``OUTLIER_IQR_K``).
     The centrality values are saved under ``result_base_path/centrality/``
-    together with the settings they were computed with, and recomputed
-    whenever those settings change.
+    together with the settings, group rosters and a key of the kinectome
+    files they were computed with, and recomputed whenever one of these
+    changes.
     """
     from config import (CENTRALITY_CONDITION_TASKS, CENTRALITY_CORRECTION_METHODS,
                         CENTRALITY_PLOT_YLIM, CENTRALITY_WITHIN_COMMUNITY,
                         EXCLUDE_MARKERS_BY_TASK, GRAPH_WEIGHT_OFFSET, KINECTOME_SAVE_PATH,
-                        MARKER_LIST_AFFECT, MATCH_SUBJECTS_ACROSS_TASKS, OUTLIER_IQR_K,
-                        REMOVE_OUTLIERS)
+                        MATCH_SUBJECTS_ACROSS_TASKS, OUTLIER_IQR_K, REMOVE_OUTLIERS)
 
     community_centrality = CENTRALITY_WITHIN_COMMUNITY
+    kinematics = kinematics_list[0]
+    tracksys = tracking_systems[0]
+    run = runs[0]
 
     correction_methods = list(CENTRALITY_CORRECTION_METHODS)
     if not correction_methods:
@@ -302,9 +322,14 @@ def centrality_main(diagnosis, kinematics_list, task_names, tracking_systems, ru
     # Age-matched groups per task (the same procedure as every other analysis)
     task_disease_ids, task_control_ids = get_matched_groups_for_task(diagnosis, task_names)
 
+    # All participants across tasks (data structure only); per-task group
+    # membership is enforced in the loop below
+    all_disease_ids = sorted(set(s for ids in task_disease_ids.values() for s in ids))
+    all_control_ids = sorted(set(s for ids in task_control_ids.values() for s in ids))
+
     # Settings that change the centrality values but are not in the file name
     settings = {
-        'format': 3,
+        'format': 4,
         'graph_weight_offset': GRAPH_WEIGHT_OFFSET,
         'task_names': list(task_names),
         'kinematics': list(kinematics_list),
@@ -315,10 +340,13 @@ def centrality_main(diagnosis, kinematics_list, task_names, tracking_systems, ru
         'match_subjects_across_tasks': MATCH_SUBJECTS_ACROSS_TASKS,
         'disease_ids': {t: list(task_disease_ids.get(t, [])) for t in task_names},
         'control_ids': {t: list(task_control_ids.get(t, [])) for t in task_names},
-        'marker_list': list(MARKER_LIST_AFFECT),
+        'kinectome_files': kinectome_cache_key(KINECTOME_SAVE_PATH, all_disease_ids + all_control_ids),
+        'marker_list': list(marker_list),
         'excluded_markers': {t: list(EXCLUDE_MARKERS_BY_TASK.get(t, [])) for t in task_names},
         'consensus_communities': [sorted(c) for c in consensus_communities],
     }
+
+    group_name = clinical_group_name(diagnosis)
 
     group_centrality_data = None
     if centrality_pickle_path.exists():
@@ -337,91 +365,71 @@ def centrality_main(diagnosis, kinematics_list, task_names, tracking_systems, ru
             print(f"Saved centrality values in {centrality_pickle_path.name} are out of date ({reason}) — recomputing.")
 
     if group_centrality_data is None:
-        # All participants across tasks (data structure only); per-task group
-        # membership is enforced in the loop below
-        all_disease_ids = sorted(set(s for ids in task_disease_ids.values() for s in ids))
-        all_control_ids = sorted(set(s for ids in task_control_ids.values() for s in ids))
-
-        group_name = f"{diagnosis[0][10:].capitalize()}"
-
-        group_centrality_data = {group_name: {}, "Control": {}}
+        group_centrality_data = {group_name: {}, CONTROL_GROUP: {}}
         for sub_id in all_disease_ids:
             group_centrality_data[group_name][sub_id] = {}
         for sub_id in all_control_ids:
-            group_centrality_data["Control"][sub_id] = {}
+            group_centrality_data[CONTROL_GROUP][sub_id] = {}
 
-        for kinematics in kinematics_list:
-            for sub_id in all_disease_ids + all_control_ids:
-                group = group_name if sub_id in all_disease_ids else "Control"
+        skipped_cycles = []   # (group, sub_id, task, n_skipped, n_cycles)
 
-                for tracksys in tracking_systems:
-                    for task_name in task_names:
-                        # Skip participants not in this task's matched group
-                        task_disease = task_disease_ids.get(task_name, [])
-                        task_control = task_control_ids.get(task_name, [])
-                        if group == group_name and sub_id not in task_disease:
-                            continue
-                        if group == "Control" and sub_id not in task_control:
-                            continue
+        for sub_id in all_disease_ids + all_control_ids:
+            group = group_name if sub_id in all_disease_ids else CONTROL_GROUP
+            sub_run = run_for_subject(sub_id, run, all_disease_ids, pd_on)
 
-                        if task_name not in group_centrality_data[group][sub_id]:
-                            group_centrality_data[group][sub_id][task_name] = {}
+            for task_name in task_names:
+                # Skip participants not in this task's matched group
+                task_roster = (task_disease_ids if group == group_name else task_control_ids).get(task_name, [])
+                if sub_id not in task_roster:
+                    continue
 
-                        for run in runs:
-                            if sub_id in pd_on:  # measured 'on', but without 'run-on' in the file name
-                                run = 'on'
-                            elif sub_id not in all_disease_ids:  # controls have no run
-                                run = None
+                group_centrality_data[group][sub_id][task_name] = {}
 
-                            kinectomes = load_kinectomes(KINECTOME_SAVE_PATH, sub_id, task_name, tracksys,
-                                                         run, kinematics, full, correlation_method)
+                kinectomes = load_kinectomes(KINECTOME_SAVE_PATH, sub_id, task_name, tracksys,
+                                             sub_run, kinematics, full, correlation_method)
+                if not kinectomes:
+                    continue
 
-                            if kinectomes is None:
-                                continue
+                # Strip excluded markers (e.g. upper limb for dual tasks). The
+                # helper takes the base marker names for full and directional
+                # kinectomes; always pass the original marker_list.
+                exclude = EXCLUDE_MARKERS_BY_TASK.get(task_name, [])
+                current_markers = [m for m in marker_list if m not in exclude]
+                if exclude:
+                    kinectomes = [exclude_markers_from_kinectome(k, marker_list, exclude)[0]
+                                  for k in kinectomes]
 
-                            # Strip excluded markers (e.g. upper limb for dual tasks)
-                            # and build the matching task-specific marker list
-                            current_markers = MARKER_LIST_AFFECT.copy()
-                            exclude = EXCLUDE_MARKERS_BY_TASK.get(task_name, [])
-                            if exclude:
-                                reduced = []
-                                for k in kinectomes:
-                                    k_reduced, current_markers = exclude_markers_from_kinectome(k, current_markers, exclude)
-                                    reduced.append(k_reduced)
-                                kinectomes = reduced
+                # Skip gait cycles with NaN correlations (a NaN gives no edge
+                # in build_graph, which would lower the centrality)
+                n_cycles = len(kinectomes)
+                kinectomes = [k for k in kinectomes if not np.isnan(k).any()]
+                if len(kinectomes) < n_cycles:
+                    skipped_cycles.append((group, sub_id, task_name, n_cycles - len(kinectomes), n_cycles))
+                if not kinectomes:
+                    continue
 
-                            # Graphs with the marker list that matches the (reduced) kinectome
-                            graphs = all_graphs_for_subject(kinectomes, current_markers)
-                            subject_average_weights = {}
+                # Graphs with the marker list that matches the (reduced) kinectome
+                graphs = all_graphs_for_subject(kinectomes, current_markers)
 
-                            # ['full'] for full kinectomes, ['AP','ML','V'] otherwise
-                            directions = list(graphs.keys()) if graphs else []
+                # ['full'] for full kinectomes, ['AP','ML','V'] otherwise
+                for direction, direction_graphs in graphs.items():
+                    if not direction_graphs:
+                        continue
+                    if community_centrality:
+                        total_weights = [community_weighted_degree_centrality(g, consensus_communities)
+                                         for g in direction_graphs]
+                    else:
+                        total_weights = [weighted_degree_centrality(g) for g in direction_graphs]
+                    # Mean centrality across gait cycles
+                    group_centrality_data[group][sub_id][task_name][direction] = {
+                        node: np.mean([w[node] for w in total_weights]) for node in total_weights[0]}
 
-                            for direction in directions:
-                                direction_graphs = graphs[direction]
-                                if not direction_graphs:
-                                    continue
-                                total_weights = []
-                                for current_graph in direction_graphs:
-                                    if community_centrality:
-                                        weights = community_weighted_degree_centrality(current_graph, consensus_communities)
-                                    else:
-                                        weights = weighted_degree_centrality(current_graph)
-                                    total_weights.append(weights)
-                                if not total_weights:
-                                    continue
-                                # Mean centrality across gait cycles
-                                subject_average_weights[direction] = {
-                                    node: np.mean([w[node] for w in total_weights]) for node in total_weights[0]}
-
-                            # Store this participant's values per node
-                            for direction in directions:
-                                if direction not in subject_average_weights:
-                                    continue
-                                if direction not in group_centrality_data[group][sub_id][task_name]:
-                                    group_centrality_data[group][sub_id][task_name][direction] = {}
-                                for node in subject_average_weights[direction]:
-                                    group_centrality_data[group][sub_id][task_name][direction][node] = subject_average_weights[direction][node]
+        if skipped_cycles:
+            print(f"[centrality] Gait cycles skipped because their kinectome contains NaN "
+                  f"({len(skipped_cycles)} participant/task combination(s)):")
+            for group, sub_id, task_name, n_skip, n_all in skipped_cycles:
+                note = " — participant left out of this task" if n_skip == n_all else ""
+                print(f"    {group} {sub_id} {task_name}: {n_skip} of {n_all} cycles{note}")
 
         # Number of finite centrality values stored
         _n_values = 0
@@ -434,11 +442,12 @@ def centrality_main(diagnosis, kinematics_list, task_names, tracking_systems, ru
                                 _n_values += 1
         print(f"[centrality] stored {_n_values} finite centrality values "
               f"across {len(group_centrality_data.get(group_name, {}))} {group_name} "
-              f"+ {len(group_centrality_data.get('Control', {}))} Control subjects")
+              f"+ {len(group_centrality_data.get(CONTROL_GROUP, {}))} {CONTROL_GROUP} subjects")
         if _n_values == 0:
             print("[centrality] WARNING: no centrality values were computed — "
                   "check that load_kinectomes finds files and all_graphs_for_subject "
                   "returns non-empty graphs for these subjects/tasks.")
+            return None
 
         # Drop participants/tasks without usable data, so the CSV and the
         # statistics only see real observations
