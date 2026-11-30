@@ -3,9 +3,8 @@ config_local.py
 
 # --- Participant data and pipeline outputs: never commit --------------------
 data/
-kinectomes/
-results/
-results_debugged/
+kinectomes*/
+results*/
 *.tsv
 *.csv
 *.xlsx
