@@ -258,7 +258,9 @@ HEEL_MARKERS = ('l_heel', 'r_heel')
 # side with the higher score is more affected, separately for the upper limbs
 # (UPPER_LIMB_MARKERS, items 3.3-3.6) and for the pelvis and lower limbs
 # (items 3.3, 3.7, 3.8). Without them (e.g. controls) AFFECTED_SIDE_DEFAULT
-# ("left" or "right") is the more-affected side.
+# ("left" or "right") is the more-affected side. The ML axis of every
+# participant points towards the more-affected side of the pelvis/lower limbs
+# (ML is mirrored when that side is the right one).
 AFFECTED_SIDE_DEFAULT = "left"
 
 # Bilateral markers (MARKER_LIST names without "l_"/"r_") whose side follows

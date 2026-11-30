@@ -227,6 +227,15 @@ def calculate_kinectome(data: pd.DataFrame, pelvis_xy: np.ndarray, events: pd.Da
     out_dir = Path(KINECTOME_SAVE_PATH) / f"sub-{sub_id}"
     out_dir.mkdir(parents=True, exist_ok=True)
     reorder_idx = affected_side_order(marker_list, demographics_row, full_kinectomes)
+    # Sorting by side relabels left and right markers, i.e. it mirrors the body
+    # when the more-affected side is the right one. A mirror image also reverses
+    # the ML axis, so ML is negated then: ML always points towards the
+    # more-affected side of the pelvis/lower limbs (one rule per participant,
+    # also for the arms when their more-affected side differs). This changes the
+    # sign of AP x ML and ML x V correlations of full kinectomes only;
+    # directional kinectomes (ML x ML) are unchanged.
+    mirror_ml = more_affected_sides(demographics_row)[1] == 'right'
+    ml_columns = [f"{m}_{K}_y" for m in marker_list]
 
     run_token = f"_run-{run}" if run else ""
     full_token = "_full" if full_kinectomes else ""
@@ -243,6 +252,8 @@ def calculate_kinectome(data: pd.DataFrame, pelvis_xy: np.ndarray, events: pd.Da
             continue
 
         cycle = resample(rotate_to_heading(window, heading), CYCLE_LENGTH)
+        if mirror_ml:
+            cycle[ml_columns] = -cycle[ml_columns]
 
         if full_kinectomes:
             corr, lag = correlation_matrices(cycle, ordered_columns, correlation_method)
