@@ -36,6 +36,10 @@ from pathlib import Path
 # =============================================================================
 # 1. PATHS
 # =============================================================================
+# How to write a path: copy the folder address from Windows Explorer and put
+# it between r"..." (the r matters: it keeps the backslashes as they are):
+#   RAW_DATA_PATH = Path(r"Z:\My Study\rawdata")
+# Forward slashes also work on every system: Path("Z:/My Study/rawdata").
 
 # Raw motion data. With the default BIDS loader (section 3):
 #   RAW_DATA_PATH/sub-<id>/motion/sub-<id>_task-<task>[_run-<run>]_tracksys-<sys>_motion.tsv
