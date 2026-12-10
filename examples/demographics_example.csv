@@ -1,0 +1,11 @@
+id,age,sex,handedness,height,weight,bmi,diagnosis_young,diagnosis_old,diagnosis_parkinson,diagnosis_stroke,diagnosis_MS,diagnosis_LBP,med_state,disease_duration,hoehn_yahr,ledd,updrs_3_total,updrs_3_3_rigidity_rue,updrs_3_3_rigidity_lue,updrs_3_3_rigidity_rle,updrs_3_3_rigidity_lle,updrs_3_4_finger_taps_r,updrs_3_4_finger_taps_l,updrs_3_5_hand_movement_r,updrs_3_5_hand_movement_l,updrs_3_6_pro_sub_hand_r,updrs_3_6_pro_sub_hand_l,updrs_3_7_foot_tap_r,updrs_3_7_foot_tap_l,updrs_3_8_leg_agility_r,updrs_3_8_leg_agility_l
+1,68,male,0,178,82,25.88,0,0,1,0,0,0,off,6,2.0,450,32,1,2,0,1,1,2,1,2,0,1,1,2,0,1
+1,68,male,0,178,82,25.88,0,0,1,0,0,0,on,6,2.0,450,18,0,1,0,1,1,1,0,1,0,1,0,1,0,1
+2,74,female,0,162,61,23.24,0,0,1,0,0,0,off,9,2.5,720,41,2,1,2,1,2,1,2,1,1,1,2,1,2,1
+2,74,female,0,162,61,23.24,0,0,1,0,0,0,on,9,2.5,720,24,1,1,1,0,1,1,1,0,1,1,1,0,1,1
+3,61,male,1,184,90,26.58,0,0,1,0,0,0,off,3,1.5,300,27,1,2,1,1,1,1,1,1,0,1,1,2,0,1
+3,61,male,1,184,90,26.58,0,0,1,0,0,0,on,3,1.5,300,13,1,1,0,1,1,1,0,0,0,0,0,1,0,0
+4,66,female,0,168,70,24.8,0,1,0,0,0,0,,,,,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+5,71,male,0,175,79,25.8,0,1,0,0,0,0,,,,,3,0,0,0,1,0,0,0,0,0,0,0,0,0,0
+6,76,female,1,158,57,22.83,0,1,0,0,0,0,,,,,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+7,27,male,0,181,74,22.59,1,0,0,0,0,0,,,,,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0

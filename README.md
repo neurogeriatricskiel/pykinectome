@@ -172,6 +172,8 @@ One row per participant (and per medication condition for the clinical group):
 | `handedness` | no | 0 = right, 1 = left (ties of the affected side) |
 | `sex`, `height`, `weight`, `bmi`, `updrs_3_total` | no | Demographics table (each used if present) |
 
+An example file with made-up values is in [`examples/demographics_example.csv`](examples/demographics_example.csv). Other columns (e.g. `disease_duration`, `hoehn_yahr`, `ledd`, further diagnosis columns) are allowed and ignored unless named in `config.py`.
+
 With `GROUP_MODE = "manual"`, list the IDs in `TREATMENT_IDS` (clinical group) and `CONTROL_IDS` (control pool); the demographics file is still needed for age and affected side.
 
 In every analysis, the clinical participants with kinectomes are compared with a 1:1 age-matched control group (greedy nearest age, without replacement) drawn from the control pool — separately per task, or once for all tasks with `MATCH_SUBJECTS_ACROSS_TASKS = True`.

@@ -7,6 +7,7 @@ kinectomes*/
 results*/
 *.tsv
 *.csv
+!examples/demographics_example.csv
 *.xlsx
 *.xls
 *.c3d
